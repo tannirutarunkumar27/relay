@@ -8,8 +8,8 @@
     "build": "tsc -p tsconfig.json",
     "start": "node dist/index.js",
     "worker": "node dist/worker.js",
-    "migrate": "tsx src/migrate.ts",
-    "seed": "tsx src/seed.ts",
+    "migrate": "tsx src/cli.ts migrate",
+    "seed": "tsx src/cli.ts seed",
     "bench": "tsx bench/bench.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
@@ -19,6 +19,7 @@
     "@fastify/helmet": "^13.2.1",
     "@fastify/rate-limit": "^11.3.0",
     "@fastify/websocket": "^11.3.8",
+    "@vercel/functions": "^4.0.0",
     "bcryptjs": "^3.0.3",
     "fastify": "^5.12.9",
     "ioredis": "^6.1.1",

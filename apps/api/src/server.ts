@@ -14,9 +14,13 @@ import orgRoutes from './routes/orgs.js';
 import ticketRoutes from './routes/tickets.js';
 import insightRoutes from './routes/insights.js';
 import realtimeRoutes from './routes/realtime.js';
+import internalRoutes from './routes/internal.js';
+import { waitUntil } from '@vercel/functions';
+import { drain } from './jobs.js';
 
 declare module 'fastify' { interface FastifyInstance { db: typeof pool } }
 
+const serverless = !!process.env.VERCEL; // no persistent connections / background worker
 client.collectDefaultMetrics({ prefix: 'relay_' });
 const httpHist = new client.Histogram({
   name: 'relay_http_request_duration_seconds', help: 'HTTP latency',
@@ -39,9 +43,16 @@ export async function buildServer() {
     keyGenerator: (req) => (req.headers.authorization?.slice(-24) ?? req.ip),
     skipOnError: true,
   });
-  await app.register(websocket);
+  if (!serverless) await app.register(websocket);
 
   app.addHook('onSend', async (req, reply) => { reply.header('x-request-id', req.id); });
+  // Serverless has no always-on worker: after any write, relay the outbox in the background of this invocation
+  // (automations, notifications, webhooks run within seconds). A scheduled call to /internal/drain is the safety net.
+  if (serverless) {
+    app.addHook('onResponse', async (req) => {
+      if (req.method !== 'GET' && req.method !== 'OPTIONS') waitUntil(drain().catch((e) => req.log.error(e)));
+    });
+  }
   app.addHook('onResponse', async (req, reply) => {
     httpHist.labels(req.method, req.routeOptions.url ?? 'unknown', String(reply.statusCode)).observe(reply.elapsedTime / 1000);
   });
@@ -77,7 +88,8 @@ export async function buildServer() {
     await api.register(orgRoutes);
     await api.register(ticketRoutes);
     await api.register(insightRoutes);
-    await api.register(realtimeRoutes);
+    if (!serverless) await api.register(realtimeRoutes);
+    await api.register(internalRoutes);
   }, { prefix: '/api/v1' });
 
   return app;

@@ -1,7 +1,6 @@
 import { hashPassword } from './auth.js';
 import { many, one, pool, tx } from './db.js';
 import { migrate } from './migrate.js';
-import { redis } from './redis.js';
 import { createTicket, updateTicket } from './tickets.js';
 
 const PEOPLE = [
@@ -34,7 +33,7 @@ const SUP_TITLES = [
 
 const pick = <T,>(a: readonly T[], i: number) => a[i % a.length];
 
-async function main() {
+export async function seed() {
   await migrate();
   if (await one(pool, "select 1 from users where email = 'demo@relay.dev'")) {
     console.log('Seed data already present (demo@relay.dev). Skipping.');
@@ -118,5 +117,3 @@ async function main() {
   });
   console.log('Seeded. Log in with demo@relay.dev / password123');
 }
-
-main().then(async () => { await pool.end(); redis.disconnect(); }).catch((e) => { console.error(e); process.exit(1); });

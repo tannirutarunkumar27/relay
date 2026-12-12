@@ -1,9 +1,12 @@
 import { readdir, readFile } from 'node:fs/promises';
-import { fileURLToPath } from 'node:url';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { pool } from './db.js';
 
-const dir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../migrations');
+// Resolved from the working directory so it works under tsx (apps/api), Docker (/app) and serverless (repo root).
+const dir = [process.env.MIGRATIONS_DIR, 'migrations', 'apps/api/migrations']
+  .filter((d): d is string => !!d).map((d) => path.resolve(process.cwd(), d)).find((d) => existsSync(d))
+  ?? path.resolve(process.cwd(), 'migrations');
 
 /** Idempotent, ordered, transactional migrations guarded by an advisory lock (safe with N replicas). */
 export async function migrate() {
@@ -31,8 +34,4 @@ export async function migrate() {
     await c.query('select pg_advisory_unlock(727274)').catch(() => {});
     c.release();
   }
-}
-
-if (process.argv[1] && fileURLToPath(import.meta.url) === path.resolve(process.argv[1])) {
-  migrate().then(() => pool.end()).catch((e) => { console.error(e); process.exit(1); });
 }

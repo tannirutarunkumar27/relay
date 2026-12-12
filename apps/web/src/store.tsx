@@ -82,6 +82,16 @@ export function useLiveReload(reload: (quiet: boolean) => void, filter: (topic: 
     });
     return () => { off(); clearTimeout(t); };
   }, [reload]);
+
+  // No WebSocket (e.g. serverless deployments): fall back to a slow quiet refresh so views stay reasonably fresh.
+  useEffect(() => {
+    let poll: ReturnType<typeof setInterval> | undefined;
+    const off = realtime.onStatus((on) => {
+      clearInterval(poll);
+      if (!on) poll = setInterval(() => { if (!document.hidden) reload(true); }, 20_000);
+    });
+    return () => { off(); clearInterval(poll); };
+  }, [reload]);
 }
 
 const membersCache = new Map<string, Promise<Member[]>>();
