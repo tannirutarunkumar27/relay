@@ -1,0 +1,6 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "installCommand": "echo 'install happens inside build.sh'",
+  "buildCommand": "bash build.sh"
+}

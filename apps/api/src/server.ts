@@ -16,7 +16,7 @@ import insightRoutes from './routes/insights.js';
 import realtimeRoutes from './routes/realtime.js';
 import internalRoutes from './routes/internal.js';
 import { waitUntil } from '@vercel/functions';
-import { drain } from './jobs.js';
+import { drain, scanSla } from './jobs.js';
 
 declare module 'fastify' { interface FastifyInstance { db: typeof pool } }
 
@@ -49,8 +49,13 @@ export async function buildServer() {
   // Serverless has no always-on worker: after any write, relay the outbox in the background of this invocation
   // (automations, notifications, webhooks run within seconds). A scheduled call to /internal/drain is the safety net.
   if (serverless) {
+    let lastSlaScan = 0;
     app.addHook('onResponse', async (req) => {
-      if (req.method !== 'GET' && req.method !== 'OPTIONS') waitUntil(drain().catch((e) => req.log.error(e)));
+      if (req.method === 'GET' || req.method === 'OPTIONS') return;
+      waitUntil((async () => {
+        await drain();
+        if (Date.now() - lastSlaScan > 30_000) { lastSlaScan = Date.now(); await scanSla(); } // no cron here: piggyback the SLA scan
+      })().catch((e) => req.log.error(e)));
     });
   }
   app.addHook('onResponse', async (req, reply) => {
