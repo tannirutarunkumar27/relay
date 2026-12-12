@@ -1,0 +1,47 @@
+# One command, whole stack:  docker compose up --build   →  http://localhost:8080  (demo@relay.dev / password123 after `seed`)
+x-api: &api
+  build: { context: ., dockerfile: apps/api/Dockerfile }
+  environment: &env
+    DATABASE_URL: postgres://relay:relay@postgres:5432/relay
+    REDIS_URL: redis://redis:6379
+    JWT_SECRET: ${JWT_SECRET:-change-me-in-real-deployments-0123456789}
+    NODE_ENV: production
+    CORS_ORIGIN: http://localhost:8080
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+  restart: unless-stopped
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment: { POSTGRES_USER: relay, POSTGRES_PASSWORD: relay, POSTGRES_DB: relay }
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck: { test: ["CMD-SHELL", "pg_isready -U relay"], interval: 5s, timeout: 3s, retries: 10 }
+    restart: unless-stopped
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
+    volumes: [redisdata:/data]
+    healthcheck: { test: ["CMD", "redis-cli", "ping"], interval: 5s, timeout: 3s, retries: 10 }
+    restart: unless-stopped
+  api:
+    <<: *api
+    deploy: { replicas: 2 }          # stateless: scale with `--scale api=N`
+    expose: ["4000"]
+  worker:
+    <<: *api
+    command: ["node", "dist/worker.js"]
+    healthcheck: { disable: true }
+  seed:
+    <<: *api
+    profiles: ["seed"]
+    command: ["node", "-e", "import('./dist/seed.js')"]
+    restart: "no"
+  web:
+    build: { context: ., dockerfile: apps/web/Dockerfile }
+    ports: ["8080:8080"]
+    depends_on: [api]
+    restart: unless-stopped
+
+volumes: { pgdata: {}, redisdata: {} }

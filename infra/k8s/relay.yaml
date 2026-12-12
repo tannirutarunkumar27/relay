@@ -1,0 +1,124 @@
+# Reference Kubernetes deployment. Apply with:  kubectl apply -f infra/k8s/relay.yaml
+# Assumes managed Postgres (with a read replica) + managed Redis; supply them via the relay-secrets Secret.
+apiVersion: v1
+kind: Namespace
+metadata: { name: relay }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: { name: relay-config, namespace: relay }
+data:
+  NODE_ENV: production
+  CORS_ORIGIN: https://relay.example.com
+  DB_POOL_MAX: "15"
+  RATE_LIMIT_PER_MIN: "600"
+---
+apiVersion: v1
+kind: Secret                       # replace with External Secrets / Sealed Secrets in real clusters
+metadata: { name: relay-secrets, namespace: relay }
+stringData:
+  DATABASE_URL: postgres://relay:CHANGE_ME@pg-primary.relay.svc:5432/relay
+  DATABASE_REPLICA_URL: postgres://relay:CHANGE_ME@pg-replica.relay.svc:5432/relay
+  REDIS_URL: redis://redis.relay.svc:6379
+  JWT_SECRET: CHANGE_ME_TO_A_LONG_RANDOM_STRING
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: relay-api, namespace: relay }
+spec:
+  replicas: 3
+  strategy: { type: RollingUpdate, rollingUpdate: { maxUnavailable: 0, maxSurge: 1 } }   # zero-downtime
+  selector: { matchLabels: { app: relay-api } }
+  template:
+    metadata:
+      labels: { app: relay-api }
+      annotations: { prometheus.io/scrape: "true", prometheus.io/port: "4000", prometheus.io/path: /metrics }
+    spec:
+      terminationGracePeriodSeconds: 30
+      topologySpreadConstraints:
+        - { maxSkew: 1, topologyKey: topology.kubernetes.io/zone, whenUnsatisfiable: ScheduleAnyway, labelSelector: { matchLabels: { app: relay-api } } }
+      containers:
+        - name: api
+          image: ghcr.io/example/relay-api:latest
+          ports: [{ containerPort: 4000 }]
+          envFrom: [{ configMapRef: { name: relay-config } }, { secretRef: { name: relay-secrets } }]
+          env: [{ name: MIGRATE_ON_BOOT, value: "true" }]      # advisory-locked, safe with N replicas
+          resources: { requests: { cpu: 250m, memory: 256Mi }, limits: { memory: 512Mi } }
+          startupProbe: { httpGet: { path: /healthz, port: 4000 }, failureThreshold: 30, periodSeconds: 2 }
+          readinessProbe: { httpGet: { path: /readyz, port: 4000 }, periodSeconds: 5 }
+          livenessProbe: { httpGet: { path: /healthz, port: 4000 }, periodSeconds: 10 }
+          lifecycle: { preStop: { exec: { command: ["sleep", "5"] } } }   # let the LB drain before SIGTERM
+---
+apiVersion: v1
+kind: Service
+metadata: { name: relay-api, namespace: relay }
+spec: { selector: { app: relay-api }, ports: [{ port: 4000, targetPort: 4000 }] }
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata: { name: relay-api, namespace: relay }
+spec:
+  scaleTargetRef: { apiVersion: apps/v1, kind: Deployment, name: relay-api }
+  minReplicas: 3
+  maxReplicas: 30
+  metrics: [{ type: Resource, resource: { name: cpu, target: { type: Utilization, averageUtilization: 65 } } }]
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata: { name: relay-api, namespace: relay }
+spec: { minAvailable: 2, selector: { matchLabels: { app: relay-api } } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: relay-worker, namespace: relay }
+spec:
+  replicas: 2                       # SKIP LOCKED claiming + advisory-lock SLA scanner make N workers safe
+  selector: { matchLabels: { app: relay-worker } }
+  template:
+    metadata: { labels: { app: relay-worker } }
+    spec:
+      containers:
+        - name: worker
+          image: ghcr.io/example/relay-api:latest
+          command: ["node", "dist/worker.js"]
+          envFrom: [{ configMapRef: { name: relay-config } }, { secretRef: { name: relay-secrets } }]
+          resources: { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: { name: relay-web, namespace: relay }
+spec:
+  replicas: 2
+  selector: { matchLabels: { app: relay-web } }
+  template:
+    metadata: { labels: { app: relay-web } }
+    spec:
+      containers:
+        - name: web
+          image: ghcr.io/example/relay-web:latest
+          ports: [{ containerPort: 8080 }]
+          resources: { requests: { cpu: 50m, memory: 32Mi }, limits: { memory: 64Mi } }
+          readinessProbe: { httpGet: { path: /, port: 8080 } }
+---
+apiVersion: v1
+kind: Service
+metadata: { name: relay-web, namespace: relay }
+spec: { selector: { app: relay-web }, ports: [{ port: 80, targetPort: 8080 }] }
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: relay
+  namespace: relay
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"      # long-lived WebSockets
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls: [{ hosts: [relay.example.com], secretName: relay-tls }]
+  rules:
+    - host: relay.example.com
+      http:
+        paths:
+          - { path: /api, pathType: Prefix, backend: { service: { name: relay-api, port: { number: 4000 } } } }
+          - { path: /, pathType: Prefix, backend: { service: { name: relay-web, port: { number: 80 } } } }
