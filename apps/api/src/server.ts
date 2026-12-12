@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { config } from './config.js';
 import { pool } from './db.js';
 import { HttpError } from './errors.js';
-import { redis } from './redis.js';
+import { hasRedis, redis } from './redis.js';
 import authRoutes from './routes/auth.js';
 import orgRoutes from './routes/orgs.js';
 import ticketRoutes from './routes/tickets.js';
@@ -39,7 +39,7 @@ export async function buildServer() {
   await app.register(helmet, { contentSecurityPolicy: false });
   await app.register(cors, { origin: config.CORS_ORIGIN.split(','), credentials: true });
   await app.register(rateLimit, {
-    max: config.RATE_LIMIT_PER_MIN, timeWindow: '1 minute', redis, // distributed limiter shared by all replicas
+    max: config.RATE_LIMIT_PER_MIN, timeWindow: '1 minute', redis: hasRedis ? redis : undefined, // distributed limiter shared by all replicas
     keyGenerator: (req) => (req.headers.authorization?.slice(-24) ?? req.ip),
     skipOnError: true,
   });

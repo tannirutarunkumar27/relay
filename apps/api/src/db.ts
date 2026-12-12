@@ -10,11 +10,12 @@ export const pool = new pg.Pool({
   max: config.DB_POOL_MAX,
   idleTimeoutMillis: 30_000,
   statement_timeout: 10_000,
+  ssl: config.DB_SSL ? { rejectUnauthorized: false } : undefined,
 });
 
 /** Read pool: points at a replica when configured, otherwise the primary. */
 export const readPool = config.DATABASE_REPLICA_URL
-  ? new pg.Pool({ connectionString: config.DATABASE_REPLICA_URL, max: config.DB_POOL_MAX })
+  ? new pg.Pool({ connectionString: config.DATABASE_REPLICA_URL, max: config.DB_POOL_MAX, ssl: config.DB_SSL ? { rejectUnauthorized: false } : undefined })
   : pool;
 
 export type Db = pg.Pool | pg.PoolClient;
