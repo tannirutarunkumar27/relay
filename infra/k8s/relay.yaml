@@ -20,6 +20,8 @@ stringData:
   DATABASE_URL: postgres://relay:CHANGE_ME@pg-primary.relay.svc:5432/relay
   DATABASE_REPLICA_URL: postgres://relay:CHANGE_ME@pg-replica.relay.svc:5432/relay
   REDIS_URL: redis://redis.relay.svc:6379
+  CRON_SECRET: CHANGE_ME_CRON_SECRET
+  # RESEND_API_KEY: re_...            # optional: email reminders
   JWT_SECRET: CHANGE_ME_TO_A_LONG_RANDOM_STRING
 ---
 apiVersion: apps/v1
@@ -68,21 +70,22 @@ kind: PodDisruptionBudget
 metadata: { name: relay-api, namespace: relay }
 spec: { minAvailable: 2, selector: { matchLabels: { app: relay-api } } }
 ---
-apiVersion: apps/v1
-kind: Deployment
-metadata: { name: relay-worker, namespace: relay }
+apiVersion: batch/v1
+kind: CronJob
+metadata: { name: relay-reminders, namespace: relay }
 spec:
-  replicas: 2                       # SKIP LOCKED claiming + advisory-lock SLA scanner make N workers safe
-  selector: { matchLabels: { app: relay-worker } }
-  template:
-    metadata: { labels: { app: relay-worker } }
+  schedule: "* * * * *"               # every minute: send due reminder emails, stamp missed deadlines
+  concurrencyPolicy: Forbid
+  jobTemplate:
     spec:
-      containers:
-        - name: worker
-          image: ghcr.io/example/relay-api:latest
-          command: ["node", "dist/worker.js"]
-          envFrom: [{ configMapRef: { name: relay-config } }, { secretRef: { name: relay-secrets } }]
-          resources: { requests: { cpu: 100m, memory: 192Mi }, limits: { memory: 384Mi } }
+      template:
+        spec:
+          restartPolicy: Never
+          containers:
+            - name: curl
+              image: curlimages/curl:8.10.1
+              env: [{ name: CRON_SECRET, valueFrom: { secretKeyRef: { name: relay-secrets, key: CRON_SECRET } } }]
+              command: ["sh", "-c", "curl -fsS -H \"authorization: Bearer $CRON_SECRET\" http://relay-api.relay.svc:4000/api/v1/internal/remind"]
 ---
 apiVersion: apps/v1
 kind: Deployment

@@ -1,51 +1,63 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { hashPassword, requireAuth, signToken, verifyPassword } from '../auth.js';
-import { many, one, tx } from '../db.js';
-import { HttpError, conflict } from '../errors.js';
+import { emailEnabled } from '../mailer.js';
+import { one, pool } from '../db.js';
+import { HttpError } from '../errors.js';
 import { parse } from '../validate.js';
 
-const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'org';
+const tzSchema = z.string().refine((tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } }, 'Unknown time zone');
+const publicUser = `id, username::text as username, name, role, reminder_email::text as reminder_email, email_reminders, timezone`;
+const withServer = <T extends object>(u: T) => ({ ...u, email_available: emailEnabled() });
+// Valid hash used to equalize timing when the username doesn't exist (prevents user enumeration).
+const DUMMY_HASH = '$2b$11$xAQXBsCej9lx9h6..Gp7QuJqWriM2L9IvS7yreelmXeTbRr3PA0im';
 
 export default async function authRoutes(app: FastifyInstance) {
-  // Tighter rate limit on credential endpoints (brute-force protection).
-  const strict = { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } };
-
-  app.post('/auth/register', strict, async (req, reply) => {
-    const body = parse(z.object({
-      email: z.email().max(254),
-      name: z.string().trim().min(1).max(100),
-      password: z.string().min(8).max(200),
-      orgName: z.string().trim().min(1).max(100).optional(),
-    }), req.body);
-    const hash = await hashPassword(body.password);
-    const result = await tx(async (c) => {
-      if (await one(c, 'select 1 from users where email = $1', [body.email])) throw conflict('Email already registered');
-      const user = (await one(c, 'insert into users (email, name, password_hash) values ($1,$2,$3) returning id, email, name',
-        [body.email, body.name, hash]))!;
-      const orgName = body.orgName ?? `${body.name}'s workspace`;
-      const org = (await one(c, `insert into organizations (name, slug) values ($1, $2 || '-' || substr(md5(random()::text), 1, 6))
-        returning id, name, slug`, [orgName, slugify(orgName)]))!;
-      await c.query("insert into memberships (org_id, user_id, role) values ($1, $2, 'owner')", [org.id, user.id]);
-      return { user, org };
-    });
-    reply.code(201);
-    return { token: signToken(result.user), user: result.user, orgs: [{ ...result.org, role: 'owner' }] };
-  });
+  const strict = { config: { rateLimit: { max: 15, timeWindow: '1 minute' } } };
 
   app.post('/auth/login', strict, async (req) => {
-    const body = parse(z.object({ email: z.email(), password: z.string().min(1) }), req.body);
-    const u = await one(app.db, 'select id, email, name, password_hash from users where email = $1', [body.email]);
-    // Constant-ish work whether or not the user exists, to avoid user enumeration via timing.
-    const ok = await verifyPassword(body.password, u?.password_hash ?? '$2b$11$invalidinvalidinvalidinvalidinvalidinvalidinvalidinv');
-    if (!u || !ok) throw new HttpError(401, 'invalid_credentials', 'Invalid email or password');
-    const user = { id: u.id, email: u.email, name: u.name };
-    return { token: signToken(user), user };
+    const body = parse(z.object({ username: z.string().trim().min(1).max(60), password: z.string().min(1).max(200) }), req.body);
+    const u = await one(pool, `select ${publicUser}, password_hash, is_active from users where username = $1`, [body.username]);
+    const ok = await verifyPassword(body.password, u?.password_hash ?? DUMMY_HASH);
+    if (!u || !ok || !u.is_active) throw new HttpError(401, 'invalid_credentials', 'Wrong username or password');
+    const { password_hash: _h, is_active: _a, ...user } = u;
+    return { token: signToken(user), user: withServer(user) };
   });
 
-  app.get('/me', { preHandler: requireAuth }, async (req) => {
-    const orgs = await many(app.db, `select o.id, o.name, o.slug, m.role from memberships m
-      join organizations o on o.id = m.org_id where m.user_id = $1 order by o.created_at`, [req.user.id]);
-    return { user: req.user, orgs };
+  /** Open sign-up. Every account starts as a plain user with its own private tickets; admins are created by admins. */
+  app.post('/auth/register', { config: { rateLimit: { max: 8, timeWindow: '10 minutes' } } }, async (req, reply) => {
+    const b = parse(z.object({
+      username: z.string().trim().toLowerCase().regex(/^[a-z0-9._-]{3,30}$/, '3-30 characters: letters, digits, . _ -'),
+      name: z.string().trim().min(1).max(80),
+      password: z.string().min(10, 'Use at least 10 characters').max(200),
+    }), req.body);
+    if (await one(pool, 'select 1 from users where username = $1', [b.username])) throw new HttpError(409, 'conflict', 'That username is taken');
+    const user = (await one(pool, `insert into users (username, name, role, password_hash) values ($1,$2,'user',$3) returning ${publicUser}`,
+      [b.username, b.name, await hashPassword(b.password)]))!;
+    reply.code(201);
+    return { token: signToken(user), user: withServer(user) };
+  });
+
+  app.get('/me', { preHandler: requireAuth }, async (req) => withServer((await one(pool, `select ${publicUser} from users where id = $1`, [req.user.id]))!));
+
+  app.patch('/me', { preHandler: requireAuth }, async (req) => {
+    const b = parse(z.object({
+      name: z.string().trim().min(1).max(80).optional(),
+      reminderEmail: z.union([z.email().max(254), z.literal('')]).optional(),
+      timezone: tzSchema.optional(),
+      emailReminders: z.boolean().optional(),
+    }), req.body);
+    return withServer((await one(pool, `update users set name = coalesce($2, name),
+        reminder_email = case when $3::text is null then reminder_email when $3 = '' then null else $3::citext end,
+        timezone = coalesce($4, timezone), email_reminders = coalesce($5, email_reminders) where id = $1 returning ${publicUser}`,
+      [req.user.id, b.name ?? null, b.reminderEmail ?? null, b.timezone ?? null, b.emailReminders ?? null]))!);
+  });
+
+  app.post('/me/password', { preHandler: requireAuth, ...strict }, async (req) => {
+    const b = parse(z.object({ current: z.string().min(1).max(200), next: z.string().min(10, 'Use at least 10 characters').max(200) }), req.body);
+    const u = await one(pool, 'select password_hash from users where id = $1', [req.user.id]);
+    if (!(await verifyPassword(b.current, u!.password_hash))) throw new HttpError(400, 'bad_request', 'Current password is wrong');
+    await pool.query('update users set password_hash = $2, password_changed_at = now() where id = $1', [req.user.id, await hashPassword(b.next)]);
+    return { ok: true };
   });
 }

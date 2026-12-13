@@ -3,235 +3,202 @@ import { z } from 'zod';
 import { many, one, type Db } from './db.js';
 import { badRequest, conflict, notFound } from './errors.js';
 
-export const TICKET_SELECT = `
-  select t.id, t.org_id, t.project_id, t.number, p.key || '-' || t.number as key, p.key as project_key,
-         t.type, t.title, t.description, t.status_id, s.name as status_name, s.category as status_category,
-         t.priority, t.assignee_id, a.name as assignee_name, a.email as assignee_email,
-         t.reporter_id, r.name as reporter_name, t.parent_id, t.sprint_id, sp.name as sprint_name,
-         t.story_points, t.labels, t.custom, t.rank, t.due_at, t.sla_due_at, t.sla_breached,
-         t.resolved_at, t.version, t.created_at, t.updated_at
-    from tickets t
-    join projects p on p.id = t.project_id
-    join statuses s on s.id = t.status_id
-    left join users a on a.id = t.assignee_id
-    left join users r on r.id = t.reporter_id
-    left join sprints sp on sp.id = t.sprint_id`;
-
+export const PHASES = ['open', 'in_progress', 'done', 'closed'] as const;
+export const CATEGORIES = ['travel', 'government', 'payment', 'exam', 'work', 'personal', 'other'] as const;
+const phase = z.enum(PHASES);
 const priority = z.enum(['urgent', 'high', 'medium', 'low']);
-const type = z.enum(['epic', 'story', 'task', 'bug', 'incident', 'request']);
 
-// Base field definitions carry no defaults so PATCH never resets omitted fields.
 const fields = {
-  title: z.string().trim().min(1).max(500),
-  description: z.string().max(100_000),
-  type,
+  title: z.string().trim().min(1).max(300),
+  description: z.string().max(50_000),
+  phase,
   priority,
-  statusId: z.uuid(),
-  assigneeId: z.uuid().nullable(),
-  parentId: z.uuid().nullable(),
-  sprintId: z.uuid().nullable(),
-  storyPoints: z.number().min(0).max(1000).nullable(),
-  labels: z.array(z.string().trim().toLowerCase().min(1).max(50)).max(30),
-  dueAt: z.iso.datetime().nullable(),
-  custom: z.record(z.string(), z.unknown()),
+  category: z.enum(CATEGORIES),
+  dueAt: z.iso.datetime({ offset: true }).nullable(),
+  remindBefore: z.array(z.number().int().min(0).max(60 * 24 * 30)).max(8),
+  linkUrl: z.string().trim().max(2000).regex(/^https?:\/\//i, 'Must start with http:// or https://').nullable(),
 };
 
 export const createSchema = z.object({
-  ...fields,
+  title: fields.title,
   description: fields.description.default(''),
-  type: fields.type.default('task'),
+  phase: fields.phase.default('open'),
   priority: fields.priority.default('medium'),
-  statusId: fields.statusId.optional(),
-  assigneeId: fields.assigneeId.optional(),
-  parentId: fields.parentId.optional(),
-  sprintId: fields.sprintId.optional(),
-  storyPoints: fields.storyPoints.optional(),
-  labels: fields.labels.default([]),
+  category: fields.category.default('other'),
   dueAt: fields.dueAt.optional(),
-  custom: fields.custom.default({}),
+  remindBefore: fields.remindBefore.default([1440, 60, 10, 0]),
+  linkUrl: fields.linkUrl.optional(),
+  checklist: z.array(z.string().trim().min(1).max(300)).max(30).default([]),
 });
-
 export const patchSchema = z.object(fields).partial().extend({ version: z.number().int().optional() });
 export type CreateInput = z.infer<typeof createSchema>;
 export type PatchInput = z.infer<typeof patchSchema>;
 
 const COLUMN: Record<string, string> = {
-  title: 'title', description: 'description', type: 'type', priority: 'priority', statusId: 'status_id',
-  assigneeId: 'assignee_id', parentId: 'parent_id', sprintId: 'sprint_id', storyPoints: 'story_points',
-  labels: 'labels', dueAt: 'due_at', custom: 'custom',
+  title: 'title', description: 'description', phase: 'phase', priority: 'priority', category: 'category',
+  dueAt: 'due_at', remindBefore: 'remind_before', linkUrl: 'link_url',
 };
 
-export interface Actor { id: string | null; source?: 'user' | 'automation' | 'system' }
+export const TICKET_SELECT = `
+  select t.id, t.number, 'TKT-' || t.number as key, t.title, t.description, t.phase, t.priority, t.category,
+         t.due_at, t.remind_before, t.link_url, t.done_at, t.closed_at, t.missed_at, t.version, t.created_at, t.updated_at,
+         (t.phase in ('open', 'in_progress') and t.due_at is not null and t.due_at < now()) as is_missed,
+         case when t.phase in ('open', 'in_progress') and t.due_at < now() then floor(extract(epoch from (now() - t.due_at)) / 60)::int end as late_minutes,
+         (select count(*)::int from ticket_checklist c where c.ticket_id = t.id) as checklist_total,
+         (select count(*)::int from ticket_checklist c where c.ticket_id = t.id and c.done) as checklist_done,
+         (select count(*)::int from ticket_comments m where m.ticket_id = t.id) as comment_count
+    from tickets t`;
 
-export async function emit(db: Db, orgId: string, topic: string, payload: Record<string, unknown>) {
-  await db.query('insert into outbox (org_id, topic, payload) values ($1, $2, $3)', [orgId, topic, payload]);
+async function logActivity(db: Db, ticketId: string, actorId: string, action: string, changes: object = {}) {
+  await db.query('insert into ticket_activity (ticket_id, actor_id, action, changes) values ($1,$2,$3,$4)', [ticketId, actorId, action, changes]);
 }
 
-async function logActivity(db: Db, orgId: string, ticketId: string, actor: Actor, action: string, changes: object = {}) {
-  await db.query('insert into activity (org_id, ticket_id, actor_id, action, changes) values ($1,$2,$3,$4,$5)',
-    [orgId, ticketId, actor.id, action, changes]);
+/** Rebuilds the not-yet-sent reminders from due_at + offsets. Reminders already sent stay sent unless their time moved. */
+export async function syncReminders(db: Db, ticketId: string) {
+  await db.query('delete from reminders where ticket_id = $1 and sent_at is null and offset_min >= 0', [ticketId]);
+  await db.query(`
+    insert into reminders (ticket_id, offset_min, fire_at)
+    select t.id, o, t.due_at - make_interval(mins => o) from tickets t, unnest(t.remind_before) as o
+     where t.id = $1 and t.due_at is not null and t.phase in ('open', 'in_progress') and t.deleted_at is null
+       and t.due_at - make_interval(mins => o) > now() - interval '1 minute'
+    on conflict (ticket_id, offset_min) do update
+      set sent_at = case when reminders.fire_at = excluded.fire_at then reminders.sent_at end,
+          fire_at = excluded.fire_at,
+          attempts = case when reminders.fire_at = excluded.fire_at then reminders.attempts else 0 end,
+          last_error = case when reminders.fire_at = excluded.fire_at then reminders.last_error end`, [ticketId]);
 }
 
-export async function getTicket(db: Db, id: string) {
-  return one(db, `${TICKET_SELECT} where t.id = $1 and t.deleted_at is null`, [id]);
+export async function getTicket(db: Db, ownerId: string, id: string) {
+  return one(db, `${TICKET_SELECT} where t.id = $1 and t.owner_id = $2 and t.deleted_at is null`, [id, ownerId]);
 }
 
-async function slaDue(db: Db, projectId: string, prio: string, from = new Date()) {
-  const pol = await one<{ resolve_minutes: number }>(db,
-    'select resolve_minutes from sla_policies where project_id = $1 and priority = $2', [projectId, prio]);
-  return pol ? new Date(from.getTime() + pol.resolve_minutes * 60_000).toISOString() : null;
-}
-
-async function assertSameProject(db: Db, projectId: string, input: Partial<CreateInput>) {
-  if (input.statusId) {
-    const s = await one(db, 'select 1 from statuses where id = $1 and project_id = $2', [input.statusId, projectId]);
-    if (!s) throw badRequest('statusId does not belong to this project');
+export async function createTicket(c: PoolClient, ownerId: string, input: CreateInput) {
+  const { ticket_seq } = (await one<{ ticket_seq: number }>(c, 'update users set ticket_seq = ticket_seq + 1 where id = $1 returning ticket_seq', [ownerId]))!;
+  const now = new Date().toISOString();
+  const row = (await one<{ id: string }>(c, `
+    insert into tickets (owner_id, number, title, description, phase, priority, category, due_at, remind_before, link_url, done_at, closed_at)
+    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) returning id`,
+    [ownerId, ticket_seq, input.title, input.description, input.phase, input.priority, input.category, input.dueAt ?? null,
+     [...new Set(input.remindBefore)].sort((a, b) => b - a), input.linkUrl ?? null,
+     input.phase === 'done' || input.phase === 'closed' ? now : null, input.phase === 'closed' ? now : null]))!;
+  for (const [i, text] of input.checklist.entries()) {
+    await c.query('insert into ticket_checklist (ticket_id, text, position) values ($1,$2,$3)', [row.id, text, i]);
   }
-  if (input.sprintId) {
-    const s = await one(db, "select 1 from sprints where id = $1 and project_id = $2 and state <> 'closed'", [input.sprintId, projectId]);
-    if (!s) throw badRequest('sprintId is not an open sprint of this project');
-  }
-  if (input.parentId) {
-    const s = await one(db, 'select 1 from tickets where id = $1 and project_id = $2 and deleted_at is null', [input.parentId, projectId]);
-    if (!s) throw badRequest('parentId must be a ticket in this project');
-  }
+  await logActivity(c, row.id, ownerId, 'created');
+  await syncReminders(c, row.id);
+  return getTicket(c, ownerId, row.id);
 }
 
-async function assertMember(db: Db, orgId: string, userId: string | null | undefined) {
-  if (!userId) return;
-  const m = await one(db, 'select 1 from memberships where org_id = $1 and user_id = $2', [orgId, userId]);
-  if (!m) throw badRequest('Assignee must be a member of the organization');
-}
-
-export async function createTicket(c: PoolClient, projectId: string, actor: Actor, input: CreateInput) {
-  // Row lock on the project serializes number allocation per project (gap-free keys like ENG-42).
-  const proj = await one<{ org_id: string; issue_seq: number }>(c,
-    'update projects set issue_seq = issue_seq + 1 where id = $1 and archived_at is null returning org_id, issue_seq', [projectId]);
-  if (!proj) throw notFound('Project');
-  await assertSameProject(c, projectId, input);
-  await assertMember(c, proj.org_id, input.assigneeId);
-
-  const statusId = input.statusId ?? (await one<{ id: string }>(c,
-    "select id from statuses where project_id = $1 order by (category <> 'todo'), position limit 1", [projectId]))!.id;
-  const { max } = (await one<{ max: number | null }>(c,
-    'select max(rank) as max from tickets where project_id = $1 and status_id = $2', [projectId, statusId]))!;
-  const rank = (max ?? 0) + 1024;
-  const sla = await slaDue(c, projectId, input.priority);
-
-  const row = await one<{ id: string }>(c, `
-    insert into tickets (org_id, project_id, number, type, title, description, status_id, priority, assignee_id,
-                         reporter_id, parent_id, sprint_id, story_points, labels, custom, rank, due_at, sla_due_at)
-    values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) returning id`,
-    [proj.org_id, projectId, proj.issue_seq, input.type, input.title, input.description, statusId, input.priority,
-     input.assigneeId ?? null, actor.id, input.parentId ?? null, input.sprintId ?? null, input.storyPoints ?? null,
-     [...new Set(input.labels)], input.custom, rank, input.dueAt ?? null, sla]);
-
-  const id = row!.id;
-  await c.query('insert into watchers (ticket_id, user_id) select $1, u from unnest($2::uuid[]) u where u is not null on conflict do nothing',
-    [id, [actor.id, input.assigneeId ?? null]]);
-  await logActivity(c, proj.org_id, id, actor, 'created');
-  const ticket = await getTicket(c, id);
-  await emit(c, proj.org_id, 'ticket.created', { ticket, actor });
-  return ticket;
-}
-
-export async function updateTicket(c: PoolClient, id: string, actor: Actor, patch: PatchInput) {
-  const cur = await one(c, 'select * from tickets where id = $1 and deleted_at is null for update', [id]);
+export async function updateTicket(c: PoolClient, ownerId: string, id: string, patch: PatchInput) {
+  const cur = await one(c, 'select * from tickets where id = $1 and owner_id = $2 and deleted_at is null for update', [id, ownerId]);
   if (!cur) throw notFound('Ticket');
   if (patch.version !== undefined && patch.version !== cur.version) {
-    throw conflict('Ticket was modified by someone else', { currentVersion: cur.version });
+    throw conflict('This ticket was changed somewhere else. Reload to see the latest.', { currentVersion: cur.version });
   }
-  await assertSameProject(c, cur.project_id, patch);
-  if (patch.assigneeId !== undefined) await assertMember(c, cur.org_id, patch.assigneeId);
-  if (patch.parentId === id) throw badRequest('A ticket cannot be its own parent');
-
   const sets: string[] = [];
   const vals: unknown[] = [];
   const changes: Record<string, { from: unknown; to: unknown }> = {};
   for (const [k, col] of Object.entries(COLUMN)) {
-    const v = (patch as Record<string, unknown>)[k];
-    if (v === undefined) continue;
-    const next = k === 'labels' ? [...new Set(v as string[])] : v;
+    let next = (patch as Record<string, unknown>)[k];
+    if (next === undefined) continue;
+    if (k === 'remindBefore') next = [...new Set(next as number[])].sort((a, b) => b - a);
     const prev = cur[col];
-    const same = JSON.stringify(prev instanceof Date ? prev.toISOString() : prev) === JSON.stringify(next);
-    if (same) continue;
+    const norm = (v: unknown) => (v instanceof Date ? v.getTime() : k === 'dueAt' && typeof v === 'string' ? new Date(v).getTime() : JSON.stringify(v));
+    if (norm(prev) === norm(next)) continue;
     vals.push(next);
     sets.push(`${col} = $${vals.length}`);
-    changes[k] = { from: prev, to: next };
+    changes[k] = { from: prev instanceof Date ? prev.toISOString() : prev, to: next };
   }
-
-  let statusChanged: { from: string; to: string; category: string } | null = null;
-  if (changes.statusId) {
-    const [from, to] = await Promise.all([
-      one(c, 'select name, category from statuses where id = $1', [cur.status_id]),
-      one(c, 'select name, category from statuses where id = $1', [patch.statusId]),
-    ]);
-    statusChanged = { from: from.name, to: to.name, category: to.category };
-    if (to.category === 'done' && from.category !== 'done') sets.push('resolved_at = now()');
-    if (to.category !== 'done' && from.category === 'done') sets.push('resolved_at = null');
-    if (!changes.rank) {
-      const { max } = (await one(c, 'select max(rank) as max from tickets where project_id = $1 and status_id = $2', [cur.project_id, patch.statusId]))!;
-      vals.push((max ?? 0) + 1024);
-      sets.push(`rank = $${vals.length}`);
-    }
+  if (changes.phase) {
+    const to = changes.phase.to as string;
+    if (to === 'open' || to === 'in_progress') sets.push('done_at = null', 'closed_at = null');
+    if (to === 'done') sets.push('done_at = coalesce(done_at, now())', 'closed_at = null');
+    if (to === 'closed') sets.push('done_at = coalesce(done_at, now())', 'closed_at = now()');
   }
-  if (changes.priority) {
-    vals.push(await slaDue(c, cur.project_id, patch.priority!, cur.created_at));
-    sets.push(`sla_due_at = $${vals.length}`, 'sla_breached = false');
-  }
-  if (!sets.length) return getTicket(c, id);
-
+  if (!sets.length) return getTicket(c, ownerId, id);
   vals.push(id);
   await c.query(`update tickets set ${sets.join(', ')}, version = version + 1, updated_at = now() where id = $${vals.length}`, vals);
-  if (changes.assigneeId?.to) {
-    await c.query('insert into watchers values ($1, $2) on conflict do nothing', [id, changes.assigneeId.to]);
+  await logActivity(c, id, ownerId, changes.phase ? 'phase' : 'updated', changes);
+  if (changes.dueAt || changes.remindBefore || changes.phase) await syncReminders(c, id);
+  if (changes.dueAt || changes.phase) {
+    // A new future deadline, or finishing the ticket, ends the "missed" state.
+    await c.query(`update tickets set missed_at = null where id = $1 and missed_at is not null
+                   and (phase not in ('open', 'in_progress') or due_at is null or due_at >= now())`, [id]);
   }
-  await logActivity(c, cur.org_id, id, actor, statusChanged ? 'transitioned' : 'updated',
-    statusChanged ? { ...changes, status: statusChanged } : changes);
-  const ticket = await getTicket(c, id);
-  await emit(c, cur.org_id, 'ticket.updated', { ticket, changes: Object.keys(changes), actor });
-  if (statusChanged) await emit(c, cur.org_id, 'ticket.status_changed', { ticket, status: statusChanged, actor });
-  return ticket;
+  return getTicket(c, ownerId, id);
 }
 
-/** Drag & drop: place ticket between neighbours using fractional ranking (O(1) writes per move). */
-export async function moveTicket(c: PoolClient, id: string, actor: Actor, statusId: string, beforeId?: string, afterId?: string) {
-  const cur = await one(c, 'select project_id from tickets where id = $1 and deleted_at is null', [id]);
-  if (!cur) throw notFound('Ticket');
-  const rankOf = async (tid?: string) =>
-    tid ? (await one<{ rank: number }>(c, 'select rank from tickets where id = $1 and project_id = $2', [tid, cur.project_id]))?.rank : undefined;
-  const [before, after] = await Promise.all([rankOf(beforeId), rankOf(afterId)]);
-  let rank: number;
-  if (before !== undefined && after !== undefined) rank = (before + after) / 2;
-  else if (after !== undefined) rank = after + 1024;          // dropped below `after`
-  else if (before !== undefined) rank = before - 1024;        // dropped above `before`
-  else rank = 1024;
-  // Rebalance a column when floating precision gets too tight.
-  if (before !== undefined && after !== undefined && Math.abs(before - after) < 1e-6) {
-    await c.query(`update tickets t set rank = x.rn * 1024 from (
-      select id, row_number() over (order by rank) rn from tickets where project_id = $1 and status_id = $2) x
-      where t.id = x.id`, [cur.project_id, statusId]);
-    return moveTicket(c, id, actor, statusId, beforeId, afterId);
-  }
-  await c.query('update tickets set rank = $1 where id = $2', [rank, id]);
-  return updateTicket(c, id, actor, { statusId });
+/** Stamps tickets whose deadline passed while still open (once) and logs it. Called by the minute job. */
+export async function markMissed(db: Db): Promise<number> {
+  const r = await db.query(`
+    with m as (update tickets set missed_at = now()
+                where deleted_at is null and phase in ('open', 'in_progress') and due_at < now() and missed_at is null returning id)
+    insert into ticket_activity (ticket_id, actor_id, action) select id, null, 'missed' from m`);
+  return r.rowCount ?? 0;
 }
 
-export async function ticketDetail(db: Db, id: string) {
-  const ticket = await getTicket(db, id);
+export async function restoreTicket(c: PoolClient, ownerId: string, id: string) {
+  const r = await c.query('update tickets set deleted_at = null, updated_at = now() where id = $1 and owner_id = $2 and deleted_at is not null', [id, ownerId]);
+  if (!r.rowCount) throw notFound('Ticket');
+  await logActivity(c, id, ownerId, 'restored');
+  await syncReminders(c, id);
+  return getTicket(c, ownerId, id);
+}
+
+/** "Remind me again in N minutes" without touching the deadline. */
+export async function snoozeTicket(c: PoolClient, ownerId: string, id: string, minutes: number) {
+  const t = await getTicket(c, ownerId, id);
+  if (!t) throw notFound('Ticket');
+  if (t.phase === 'done' || t.phase === 'closed') throw badRequest('Only open tickets can be snoozed');
+  await c.query(`insert into reminders (ticket_id, offset_min, fire_at) values ($1, $2, now() + make_interval(mins => $3))
+                 on conflict (ticket_id, offset_min) do update set fire_at = excluded.fire_at, sent_at = null, attempts = 0, last_error = null`,
+    [id, -minutes, minutes]);
+  await logActivity(c, id, ownerId, 'snoozed', { minutes });
+  return t;
+}
+
+export async function ticketDetail(db: Db, ownerId: string, id: string) {
+  const ticket = await getTicket(db, ownerId, id);
   if (!ticket) throw notFound('Ticket');
-  const [comments, activity, children, links, watchers] = await Promise.all([
-    many(db, `select c.id, c.body, c.created_at, c.edited_at, c.author_id, u.name as author_name
-                from comments c left join users u on u.id = c.author_id where c.ticket_id = $1 order by c.created_at`, [id]),
-    many(db, `select a.id, a.action, a.changes, a.created_at, coalesce(u.name, 'Automation') as actor_name
-                from activity a left join users u on u.id = a.actor_id where a.ticket_id = $1 order by a.id desc limit 100`, [id]),
-    many(db, `${TICKET_SELECT} where t.parent_id = $1 and t.deleted_at is null order by t.rank`, [id]),
-    many(db, `select l.kind, 'outward' as direction, t.id, p.key || '-' || t.number as key, t.title
-                from ticket_links l join tickets t on t.id = l.to_id join projects p on p.id = t.project_id where l.from_id = $1
-              union all
-              select l.kind, 'inward', t.id, p.key || '-' || t.number, t.title
-                from ticket_links l join tickets t on t.id = l.from_id join projects p on p.id = t.project_id where l.to_id = $1`, [id]),
-    many(db, 'select u.id, u.name from watchers w join users u on u.id = w.user_id where w.ticket_id = $1', [id]),
+  const [checklist, comments, activity] = await Promise.all([
+    many(db, 'select id, text, done, position from ticket_checklist where ticket_id = $1 order by position, created_at', [id]),
+    many(db, `select m.id, m.body, m.created_at, u.name as author_name from ticket_comments m
+              left join users u on u.id = m.author_id where m.ticket_id = $1 order by m.created_at`, [id]),
+    many(db, 'select id, action, changes, created_at from ticket_activity where ticket_id = $1 order by id desc limit 100', [id]),
   ]);
-  return { ...ticket, comments, activity, children, links, watchers };
+  return { ...ticket, checklist, comments, activity };
+}
+
+export interface ListFilter { phase?: string; category?: string; q?: string; due?: string; includeClosed?: boolean }
+
+export async function listTickets(db: Db, ownerId: string, tz: string, f: ListFilter) {
+  const params: unknown[] = [ownerId];
+  const where = ['t.owner_id = $1', 't.deleted_at is null'];
+  const p = (v: unknown) => { params.push(v); return `$${params.length}`; };
+  if (f.phase === 'missed') where.push("t.phase in ('open','in_progress') and t.due_at < now()");
+  else if (f.phase) where.push(`t.phase = ${p(f.phase)}`);
+  else if (!f.includeClosed) where.push("t.phase <> 'closed'");
+  if (f.category) where.push(`t.category = ${p(f.category)}`);
+  if (f.q) where.push(`(t.title ilike ${p(`%${f.q}%`)} or t.description ilike ${p(`%${f.q}%`)} or ('TKT-' || t.number) ilike ${p(`%${f.q}%`)})`);
+  if (f.due === 'missed') where.push("t.due_at < now() and t.phase in ('open','in_progress')");
+  if (f.due === 'today') where.push(`(t.due_at at time zone ${p(tz)})::date = (now() at time zone ${p(tz)})::date`);
+  if (f.due === 'none') where.push('t.due_at is null');
+  return many(db, `${TICKET_SELECT} where ${where.join(' and ')}
+    order by (t.phase in ('done','closed')), t.due_at nulls last, t.created_at desc limit 500`, params);
+}
+
+export async function summary(db: Db, ownerId: string, tz: string) {
+  const counts = await one(db, `
+    select count(*) filter (where phase in ('open','in_progress') and due_at < now())::int as missed,
+           count(*) filter (where phase in ('open','in_progress') and due_at >= now()
+                            and (due_at at time zone $2)::date = (now() at time zone $2)::date)::int as today,
+           count(*) filter (where phase in ('open','in_progress') and due_at >= now() and due_at < now() + interval '7 days')::int as next7,
+           count(*) filter (where phase = 'open')::int as open,
+           count(*) filter (where phase = 'in_progress')::int as in_progress,
+           count(*) filter (where phase = 'done')::int as done,
+           count(*) filter (where phase = 'closed')::int as closed
+      from tickets where owner_id = $1 and deleted_at is null`, [ownerId, tz]);
+  const next = await one(db, `${TICKET_SELECT} where t.owner_id = $1 and t.deleted_at is null and t.phase in ('open','in_progress')
+                              and t.due_at >= now() order by t.due_at limit 1`, [ownerId]);
+  return { ...counts, next };
 }

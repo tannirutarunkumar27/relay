@@ -1,58 +1,51 @@
-import { useCallback, useEffect, useState } from 'react';
-import { useSearchParams } from 'react-router-dom';
-import { api, ApiError, type Project, type Ticket } from '../api';
-import { realtime } from '../realtime';
-import { useData, useSession } from '../store';
-import { Avatar, Button, PriorityIcon, Spinner, StatusDot, TypeIcon, timeAgo, useToast } from '../ui';
+import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
+import { api, ApiError, CATEGORIES, CATEGORY_LABEL, PHASES, PHASE_LABEL, type Category, type Phase, type Priority, type TicketDetail } from '../api';
+import { dayKey, fmtStamp, humanDelta, isoToLocal, localToIso, nextAt } from '../lib/time';
+import { useData, useSession, useTickets } from '../store';
+import { Button, Icon, useToast } from '../ui';
 
-type Detail = Ticket & {
-  comments: { id: string; body: string; created_at: string; author_name: string | null }[];
-  activity: { id: number; action: string; changes: any; created_at: string; actor_name: string }[];
-  children: Ticket[];
-  links: { kind: string; direction: string; id: string; key: string; title: string }[];
-  watchers: { id: string; name: string }[];
-};
+const REMINDERS: [number, string][] = [[1440, '1 day before'], [180, '3 hours'], [60, '1 hour'], [10, '10 min'], [5, '5 min'], [0, 'At the time']];
 
-const FIELD_LABEL: Record<string, string> = {
-  title: 'title', description: 'description', priority: 'priority', type: 'type', assigneeId: 'assignee',
-  sprintId: 'sprint', storyPoints: 'points', labels: 'labels', dueAt: 'due date', parentId: 'parent', statusId: 'status',
-};
-
-function describe(a: Detail['activity'][number]) {
-  if (a.action === 'created') return 'created the ticket';
-  if (a.action === 'commented') return 'commented';
-  if (a.action === 'deleted') return 'deleted the ticket';
-  if (a.action === 'automation') return <>ran automation <strong>{a.changes.rule}</strong></>;
-  if (a.action === 'transitioned') return <>moved <strong>{a.changes.status.from}</strong> → <strong>{a.changes.status.to}</strong></>;
-  const keys = Object.keys(a.changes);
-  if (keys.length === 1 && a.changes.priority) return <>set priority to <strong>{a.changes.priority.to}</strong></>;
-  return <>changed {keys.map((k) => FIELD_LABEL[k] ?? k).join(', ')}</>;
+function linkify(text: string): ReactNode[] {
+  return text.split(/(https?:\/\/[^\s]+)/g).map((part, i) =>
+    /^https?:\/\//.test(part) ? <a key={i} href={part} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>{part}</a> : <Fragment key={i}>{part}</Fragment>);
 }
 
-export default function TicketDrawer({ ticketId, orgId, onClose }: { ticketId: string; orgId: string; onClose: () => void }) {
-  const toast = useToast();
+function describe(a: TicketDetail['activity'][number]): string {
+  const c = a.changes ?? {};
+  if (a.action === 'created') return 'Created the ticket';
+  if (a.action === 'commented') return 'Added a comment';
+  if (a.action === 'missed') return 'Deadline missed';
+  if (a.action === 'restored') return 'Restored after delete';
+  if (a.action === 'snoozed') return `Snoozed for ${c.minutes} minutes`;
+  if (a.action === 'phase') return `Moved to ${PHASE_LABEL[c.phase.to as Phase]}`;
+  const names: Record<string, string> = { title: 'title', description: 'description', priority: 'priority', category: 'category', dueAt: 'deadline', remindBefore: 'reminders', linkUrl: 'link' };
+  return `Changed ${Object.keys(c).map((k) => names[k] ?? k).join(', ')}`;
+}
+
+export default function TicketDrawer({ id, onClose }: { id: string; onClose: () => void }) {
   const { user } = useSession();
-  const [, setParams] = useSearchParams();
-  const t = useData((signal) => api<Detail>(`/tickets/${ticketId}`, { signal }), [ticketId]);
-  const projectId = t.data?.project_id;
-  const project = useData((signal) => (projectId ? api<Project>(`/projects/${projectId}`, { signal }) : Promise.resolve(undefined)), [projectId]);
+  const tz = user!.timezone;
+  const toast = useToast();
+  const { reload: reloadList } = useTickets();
+  const q = useData((signal) => api<TicketDetail>(`/tickets/${id}`, { signal }), [id], { every: 15_000 });
+  const d = q.data;
   const [conflict, setConflict] = useState<Record<string, unknown> | null>(null);
-  const [editingDesc, setEditingDesc] = useState(false);
-  const [desc, setDesc] = useState('');
   const [title, setTitle] = useState('');
+  const [desc, setDesc] = useState('');
+  const [editDesc, setEditDesc] = useState(false);
+  const [dueLocal, setDueLocal] = useState('');
   const [comment, setComment] = useState('');
-  const [posting, setPosting] = useState(false);
-  const [linkKey, setLinkKey] = useState('');
+  const [newItem, setNewItem] = useState('');
+  const [link, setLink] = useState('');
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const dueRef = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { if (t.data) { setTitle(t.data.title); if (!editingDesc) setDesc(t.data.description); } }, [t.data]); // eslint-disable-line
-
-  // Live: refresh when someone else changes this ticket.
-  useEffect(() => realtime.on((ev) => {
-    const tid = ev.payload?.ticket?.id ?? ev.payload?.ticketId;
-    if (tid !== ticketId) return;
-    if (ev.payload?.actor?.id !== user?.id && ev.topic === 'ticket.updated') toast(`${ev.payload.ticket.key} was updated by someone else`);
-    t.reload(true);
-  }), [ticketId, user, t, toast]);
+  useEffect(() => {
+    if (!d) return;
+    setTitle(d.title); if (!editDesc) setDesc(d.description);
+    setDueLocal(d.due_at ? isoToLocal(d.due_at, tz) : ''); setLink(d.link_url ?? '');
+  }, [d?.version, d?.id]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !document.querySelector('.modal')) onClose(); };
@@ -60,211 +53,169 @@ export default function TicketDrawer({ ticketId, orgId, onClose }: { ticketId: s
     return () => window.removeEventListener('keydown', onKey);
   }, [onClose]);
 
-  const save = useCallback(async (patch: Record<string, unknown>, force = false) => {
-    if (!t.data) return;
-    const prev = t.data;
-    t.setData({ ...prev, ...toLocal(patch) } as Detail); // optimistic
+  const refresh = useCallback(() => { void q.reload(true); void reloadList(true); }, [q, reloadList]);
+
+  const save = async (patch: Record<string, unknown>, force = false) => {
+    if (!d) return;
     try {
-      const version = force ? (await api<Ticket>(`/tickets/${ticketId}`)).version : prev.version;
-      const updated = await api<Ticket>(`/tickets/${ticketId}`, { method: 'PATCH', body: { ...patch, version } });
-      t.setData((d) => (d ? { ...d, ...updated } : d));
-      setConflict(null);
-      t.reload(true);
+      const version = force ? (await api<TicketDetail>(`/tickets/${id}`)).version : d.version;
+      await api(`/tickets/${id}`, { method: 'PATCH', body: { ...patch, version } });
+      setConflict(null); refresh();
     } catch (e) {
-      t.setData(prev);
       if ((e as ApiError).status === 409) setConflict(patch);
       else toast((e as ApiError).message, 'error');
+      refresh();
     }
-  }, [t, ticketId, toast]);
-
-  const postComment = async () => {
-    if (!comment.trim()) return;
-    setPosting(true);
-    try {
-      await api(`/tickets/${ticketId}/comments`, { method: 'POST', idempotent: true, body: { body: comment } });
-      setComment(''); t.reload(true);
-    } catch (e) { toast((e as ApiError).message, 'error'); } finally { setPosting(false); }
   };
+  const run = async (fn: () => Promise<unknown>) => { try { await fn(); refresh(); } catch (e) { toast((e as ApiError).message, 'error'); } };
 
-  const addLink = async (kind: string) => {
-    try {
-      await api(`/tickets/${ticketId}/links`, { method: 'POST', body: { toKey: linkKey.trim().toUpperCase(), kind } });
-      setLinkKey(''); t.reload(true);
-    } catch (e) { toast((e as ApiError).message, 'error'); }
-  };
+  const setDuePreset = (iso: string | null) => { setDueLocal(iso ? isoToLocal(iso, tz) : ''); void save({ dueAt: iso }); };
+  const tomorrowAt = (h: number) => localToIso(`${dayKey(Date.now() + 86400000, tz)}T${String(h).padStart(2, '0')}:00`, tz);
 
-  const remove = async () => {
-    if (!confirm(`Delete ${t.data?.key}? This can be restored by an admin.`)) return;
-    await api(`/tickets/${ticketId}`, { method: 'DELETE' });
-    toast(`Deleted ${t.data?.key}`); onClose();
-  };
+  if (!d) return (<><div className="scrim" onClick={onClose} /><aside className="drawer"><div className="drawer-head"><div className="grow" /><Button variant="quiet" icon onClick={onClose} aria-label="Close"><Icon name="x" /></Button></div>
+    <div className="drawer-body empty">{q.error ? q.error.message : 'Loading…'}</div></aside></>);
 
-  const d = t.data;
-  const p = project.data;
-  const slaLeft = d?.sla_due_at && !d.resolved_at ? new Date(d.sla_due_at).getTime() - Date.now() : null;
+  const active = d.phase === 'open' || d.phase === 'in_progress';
+  const pct = d.checklist.length ? (100 * d.checklist.filter((c) => c.done).length) / d.checklist.length : 0;
+  const feed = [
+    ...d.comments.map((c) => ({ kind: 'c' as const, at: c.created_at, who: c.author_name ?? 'You', text: c.body, key: `c${c.id}` })),
+    ...d.activity.filter((a) => a.action !== 'commented').map((a) => ({ kind: 'e' as const, at: a.created_at, who: 'You', text: describe(a), key: `a${a.id}` })),
+  ].sort((a, b) => b.at.localeCompare(a.at));
 
   return (
     <>
-      <div className="drawer-scrim" onClick={onClose} />
-      <aside className="drawer" role="dialog" aria-label={d ? `${d.key} ${d.title}` : 'Ticket'}>
+      <div className="scrim" onClick={onClose} />
+      <aside className="drawer" role="dialog" aria-label={`${d.key} ${d.title}`}>
         <div className="drawer-head">
-          {d && <TypeIcon t={d.type} />}
-          <span className="mono muted">{d?.key}</span>
-          <div className="grow" />
-          <Button size="sm" variant="ghost" onClick={() => { navigator.clipboard?.writeText(location.origin + location.pathname + `?ticket=${ticketId}`); toast('Link copied'); }}>Copy link</Button>
-          <Button size="sm" variant="ghost" onClick={remove} aria-label="Delete ticket">🗑</Button>
-          <Button size="sm" variant="ghost" icon onClick={onClose} aria-label="Close">✕</Button>
+          <span className="chip">{d.key}</span><div className="grow" />
+          <Button variant="quiet" small onClick={() => { void navigator.clipboard?.writeText(`${location.origin}/?ticket=${d.id}`); toast('Link copied'); }}><Icon name="copy" />Copy link</Button>
+          <Button variant="quiet" small danger onClick={() => { if (confirm(`Delete ${d.key}? This can't be undone.`)) void run(async () => { await api(`/tickets/${id}`, { method: 'DELETE' }); toast(`Deleted ${d.key}`); onClose(); }); }} aria-label="Delete ticket"><Icon name="trash" /></Button>
+          <Button variant="quiet" icon small onClick={onClose} aria-label="Close"><Icon name="x" /></Button>
         </div>
-        {!d ? <div className="empty">{t.error ? t.error.message : <Spinner />}</div> : (
-          <div className="drawer-body">
-            <div className="drawer-main">
-              {conflict && (
-                <div className="conflict" role="alert">
-                  <span className="grow">Someone else changed this ticket while you were editing.</span>
-                  <Button size="sm" onClick={() => { setConflict(null); t.reload(); }}>Load latest</Button>
-                  <Button size="sm" variant="primary" onClick={() => save(conflict, true)}>Overwrite</Button>
-                </div>
-              )}
-              <input className="title-input" value={title} aria-label="Title" onChange={(e) => setTitle(e.target.value)}
-                onBlur={() => title.trim() && title !== d.title && save({ title })} onKeyDown={(e) => e.key === 'Enter' && (e.target as HTMLInputElement).blur()} />
-              <section>
-                <div className="prop-label">Description</div>
-                {editingDesc ? (
-                  <div className="col">
-                    <textarea className="textarea" autoFocus rows={8} value={desc} onChange={(e) => setDesc(e.target.value)} aria-label="Description" />
-                    <div className="row"><Button size="sm" variant="primary" onClick={() => { setEditingDesc(false); if (desc !== d.description) save({ description: desc }); }}>Save</Button>
-                      <Button size="sm" variant="ghost" onClick={() => { setEditingDesc(false); setDesc(d.description); }}>Cancel</Button></div>
-                  </div>
-                ) : (
-                  <div className="desc" role="button" tabIndex={0} onClick={() => setEditingDesc(true)} onKeyDown={(e) => e.key === 'Enter' && setEditingDesc(true)}>
-                    {d.description || <span className="subtle">Add a description…</span>}
-                  </div>
-                )}
-              </section>
+        <div className="drawer-body" ref={bodyRef}>
+          {conflict && (
+            <div className="conflict" role="alert"><span className="grow">This ticket changed somewhere else.</span>
+              <Button small onClick={() => { setConflict(null); refresh(); }}>Load latest</Button>
+              <Button small variant="primary" onClick={() => save(conflict, true)}>Keep my change</Button></div>
+          )}
 
-              {(d.children.length > 0 || d.type === 'epic') && (
-                <section>
-                  <div className="prop-label">Child issues · {d.children.filter((c) => c.status_category === 'done').length}/{d.children.length} done</div>
-                  {d.children.length > 0 && <div className="progress" style={{ margin: '6px 0 8px' }}><div style={{ width: `${100 * d.children.filter((c) => c.status_category === 'done').length / d.children.length}%` }} /></div>}
-                  {d.children.map((c) => (
-                    <button key={c.id} className="menu-item" onClick={() => setParams((sp) => { sp.set('ticket', c.id); return sp; })}>
-                      <StatusDot cat={c.status_category} /><span className="mono subtle">{c.key}</span><span className="grow truncate">{c.title}</span><Avatar name={c.assignee_name} />
-                    </button>
-                  ))}
-                </section>
-              )}
+          <textarea className="title-input" rows={1} value={title} aria-label="Title" onChange={(e) => setTitle(e.target.value)}
+            ref={(el) => { if (el) { el.style.height = '0px'; el.style.height = `${el.scrollHeight}px`; } }}
+            onBlur={() => title.trim() && title !== d.title && save({ title: title.trim() })} onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); (e.target as HTMLTextAreaElement).blur(); } }} />
 
-              <section>
-                <div className="prop-label">Links</div>
-                {d.links.map((l) => (
-                  <button key={l.id + l.kind + l.direction} className="menu-item" onClick={() => setParams((sp) => { sp.set('ticket', l.id); return sp; })}>
-                    <span className="subtle" style={{ width: 90 }}>{l.direction === 'outward' ? l.kind : l.kind === 'blocks' ? 'blocked by' : l.kind}</span>
-                    <span className="mono subtle">{l.key}</span><span className="truncate">{l.title}</span>
-                  </button>
-                ))}
-                <div className="row" style={{ marginTop: 6 }}>
-                  <input className="input input-sm" style={{ width: 130 }} placeholder="ENG-12" value={linkKey} onChange={(e) => setLinkKey(e.target.value)} aria-label="Ticket key to link" />
-                  {['blocks', 'relates', 'duplicates'].map((k) => <Button key={k} size="sm" disabled={!linkKey} onClick={() => addLink(k)}>{k}</Button>)}
-                </div>
-              </section>
-
-              <section className="timeline">
-                <div className="prop-label">Activity</div>
-                <div className="row" style={{ alignItems: 'flex-start' }}>
-                  <Avatar name={user?.name} />
-                  <div className="col grow">
-                    <textarea className="textarea" style={{ minHeight: 64 }} placeholder="Leave a comment… use @email to mention" value={comment}
-                      onChange={(e) => setComment(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) postComment(); }} aria-label="Comment" />
-                    <div><Button size="sm" variant="primary" loading={posting} disabled={!comment.trim()} onClick={postComment}>Comment</Button></div>
-                  </div>
-                </div>
-                {merge(d).map((item) => item.kind === 'comment' ? (
-                  <div key={`c${item.id}`} className="timeline-item">
-                    <Avatar name={item.author_name ?? 'Automation'} />
-                    <div className="comment"><div className="subtle" style={{ fontSize: 11, marginBottom: 4 }}><strong style={{ color: 'var(--color-text)' }}>{item.author_name ?? 'Automation'}</strong> · {timeAgo(item.created_at)}</div>{item.body}</div>
-                  </div>
-                ) : (
-                  <div key={`a${item.id}`} className="timeline-item event"><span style={{ width: 22 }} /><span><strong>{item.actor_name}</strong> {describe(item)} · {timeAgo(item.created_at)}</span></div>
-                ))}
-              </section>
-            </div>
-
-            <div className="drawer-side">
-              <Prop label="Status">
-                <select className="select select-sm" value={d.status_id} onChange={(e) => save({ statusId: e.target.value })} aria-label="Status">
-                  {p?.statuses.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
-                </select>
-              </Prop>
-              <Prop label="Priority">
-                <select className="select select-sm" value={d.priority} onChange={(e) => save({ priority: e.target.value })} aria-label="Priority">
-                  {['urgent', 'high', 'medium', 'low'].map((x) => <option key={x}>{x}</option>)}
-                </select>
-              </Prop>
-              <Prop label="Assignee">
-                <select className="select select-sm" value={d.assignee_id ?? ''} onChange={(e) => save({ assigneeId: e.target.value || null })} aria-label="Assignee">
-                  <option value="">Unassigned</option>
-                  {p?.members.map((m) => <option key={m.id} value={m.id}>{m.name}</option>)}
-                </select>
-              </Prop>
-              <Prop label="Type">
-                <select className="select select-sm" value={d.type} onChange={(e) => save({ type: e.target.value })} aria-label="Type">
-                  {['task', 'story', 'bug', 'epic', 'incident', 'request'].map((x) => <option key={x}>{x}</option>)}
-                </select>
-              </Prop>
-              {p?.kind === 'software' && (
-                <>
-                  <Prop label="Sprint">
-                    <select className="select select-sm" value={d.sprint_id ?? ''} onChange={(e) => save({ sprintId: e.target.value || null })} aria-label="Sprint">
-                      <option value="">Backlog</option>
-                      {p?.sprints.map((s) => <option key={s.id} value={s.id}>{s.name}{s.state === 'active' ? ' (active)' : ''}</option>)}
-                    </select>
-                  </Prop>
-                  <Prop label="Story points">
-                    <input className="input input-sm" type="number" min={0} defaultValue={d.story_points ?? ''} key={`sp${d.version}`} aria-label="Story points"
-                      onBlur={(e) => { const v = e.target.value === '' ? null : Number(e.target.value); if (v !== d.story_points) save({ storyPoints: v }); }} />
-                  </Prop>
-                </>
-              )}
-              <Prop label="Due date">
-                <input className="input input-sm" type="date" key={`due${d.version}`} defaultValue={d.due_at?.slice(0, 10) ?? ''} aria-label="Due date"
-                  onChange={(e) => save({ dueAt: e.target.value ? new Date(e.target.value + 'T17:00:00').toISOString() : null })} />
-              </Prop>
-              <Prop label="Labels">
-                <input className="input input-sm" key={`lb${d.version}`} defaultValue={d.labels.join(', ')} placeholder="add labels" aria-label="Labels"
-                  onBlur={(e) => { const next = e.target.value.split(',').map((s) => s.trim().toLowerCase()).filter(Boolean); if (next.join() !== d.labels.join()) save({ labels: next }); }} />
-              </Prop>
-              {d.sla_due_at && (
-                <Prop label="SLA">
-                  {d.resolved_at ? <span className={`badge ${d.sla_breached ? 'badge-danger' : 'badge-success'}`}>{d.sla_breached ? 'Breached' : 'Met'}</span>
-                    : d.sla_breached || (slaLeft ?? 0) < 0 ? <span className="badge badge-danger">Breached {timeAgo(d.sla_due_at)}</span>
-                    : <span className={`badge ${(slaLeft ?? 0) < 4 * 3600e3 ? 'badge-warning' : ''}`}>Due {timeAgo(d.sla_due_at)}</span>}
-                </Prop>
-              )}
-              <Prop label="Reporter"><span className="row"><Avatar name={d.reporter_name} />{d.reporter_name}</span></Prop>
-              <Prop label="Watchers"><span className="row">{d.watchers.map((w) => <Avatar key={w.id} name={w.name} />)}</span></Prop>
-              <div className="subtle" style={{ fontSize: 11, display: 'grid', gap: 2 }}>
-                <span>Created {timeAgo(d.created_at)}</span><span>Updated {timeAgo(d.updated_at)}</span><span>Version {d.version}</span>
+          {active && d.due_at && new Date(d.due_at).getTime() < Date.now() && (
+            <div className="missed-pill" role="alert">
+              <Icon name="alert" />
+              <div className="grow"><b>Missed</b>, {humanDelta(new Date(d.due_at).getTime() - Date.now())}. The deadline passed before this was finished.</div>
+              <div className="row wrap">
+                <Button small variant="go" onClick={() => save({ phase: 'done' })}>Mark done</Button>
+                <Button small onClick={() => save({ phase: 'closed' })}>Close</Button>
+                <Button small onClick={() => { dueRef.current?.scrollIntoView({ block: 'center' }); dueRef.current?.focus(); }}>New deadline</Button>
               </div>
-              <div className="row"><PriorityIcon p={d.priority} label /></div>
             </div>
+          )}
+
+          <div className="stepper" role="group" aria-label="Phase">
+            {PHASES.map((p) => <button key={p} className={`step ${d.phase === p ? 'on' : ''}`} data-phase={p} aria-pressed={d.phase === p} onClick={() => d.phase !== p && save({ phase: p })}>
+              {d.phase === p && (p === 'done' || p === 'closed') && <Icon name="check" />}{PHASE_LABEL[p]}</button>)}
           </div>
-        )}
+
+          <section>
+            <div className="section-title"><Icon name="clock" />Deadline</div>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <input ref={dueRef} className="input" style={{ width: 'auto', flex: '1 1 220px' }} type="datetime-local" value={dueLocal} aria-label="Deadline date and time"
+                onChange={(e) => setDueLocal(e.target.value)}
+                onBlur={() => { const iso = dueLocal ? localToIso(dueLocal, tz) : null; if (iso !== (d.due_at ? new Date(d.due_at).toISOString() : null)) void save({ dueAt: iso }); }} />
+              {d.due_at && <Button variant="quiet" small onClick={() => setDuePreset(null)}>Clear</Button>}
+            </div>
+            <div className="row wrap" style={{ gap: 8, marginTop: 10 }}>
+              <button className="chip" onClick={() => setDuePreset(new Date(Date.now() + 3600_000).toISOString())}>In 1 hour</button>
+              <button className="chip" onClick={() => setDuePreset(nextAt(21, 0, Date.now(), tz))}>Tonight, 9 PM</button>
+              <button className="chip" onClick={() => setDuePreset(tomorrowAt(9))}>Tomorrow, 9 AM</button>
+              <button className="chip" onClick={() => setDuePreset(tomorrowAt(10))}>Tomorrow, 10 AM</button>
+            </div>
+          </section>
+
+          {d.due_at && active && (
+            <section>
+              <div className="section-title"><Icon name="bell" />Remind me</div>
+              <div className="row wrap" style={{ gap: 8 }}>
+                {REMINDERS.map(([m, label]) => {
+                  const on = d.remind_before.includes(m);
+                  return <button key={m} className={`chip ${on ? 'on' : ''}`} aria-pressed={on}
+                    onClick={() => save({ remindBefore: on ? d.remind_before.filter((x) => x !== m) : [...d.remind_before, m] })}>{label}</button>;
+                })}
+              </div>
+              {!user!.reminder_email && <div className="subtle" style={{ fontSize: 13, marginTop: 8 }}>Add your email in Settings to also get these by email.</div>}
+            </section>
+          )}
+
+          <div className="grid-2">
+            <div className="field"><label htmlFor="cat">Category</label>
+              <select id="cat" className="select" value={d.category} onChange={(e) => save({ category: e.target.value as Category })}>{CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select></div>
+            <div className="field"><label htmlFor="pri">Priority</label>
+              <select id="pri" className="select" value={d.priority} onChange={(e) => save({ priority: e.target.value as Priority })}>{(['urgent', 'high', 'medium', 'low'] as const).map((p) => <option key={p} value={p}>{p[0].toUpperCase() + p.slice(1)}</option>)}</select></div>
+          </div>
+
+          <div className="field"><label htmlFor="lnk">Link</label>
+            <div className="row"><input id="lnk" className="input" placeholder="https://www.irctc.co.in" value={link} onChange={(e) => setLink(e.target.value)}
+              onBlur={() => { const v = link.trim() || null; if (v !== d.link_url) void save({ linkUrl: v }); }} />
+              {d.link_url && <a className="btn btn-icon" href={d.link_url} target="_blank" rel="noopener noreferrer" aria-label="Open link"><Icon name="link" /></a>}</div></div>
+
+          <section>
+            <div className="section-title">Notes</div>
+            {editDesc ? (
+              <div className="col"><textarea className="textarea" autoFocus value={desc} onChange={(e) => setDesc(e.target.value)} aria-label="Notes" />
+                <div className="row"><Button variant="primary" small onClick={() => { setEditDesc(false); if (desc !== d.description) void save({ description: desc }); }}>Save notes</Button>
+                  <Button variant="quiet" small onClick={() => { setEditDesc(false); setDesc(d.description); }}>Cancel</Button></div></div>
+            ) : (
+              <div className="desc-view" role="button" tabIndex={0} onClick={() => setEditDesc(true)} onKeyDown={(e) => e.key === 'Enter' && setEditDesc(true)}>
+                {d.description ? linkify(d.description) : <span className="subtle">Add details: passenger names, form numbers, anything you need on the day.</span>}</div>
+            )}
+          </section>
+
+          <section>
+            <div className="section-title"><Icon name="check" />Checklist {d.checklist.length > 0 && <span className="subtle" style={{ fontWeight: 400 }}>{d.checklist.filter((c) => c.done).length} of {d.checklist.length}</span>}</div>
+            {d.checklist.length > 0 && <div className="progress" style={{ marginBottom: 6 }}><div style={{ width: `${pct}%` }} /></div>}
+            {d.checklist.map((c) => (
+              <div key={c.id} className={`check ${c.done ? 'done' : ''}`}>
+                <input type="checkbox" checked={c.done} aria-label={c.text} onChange={(e) => run(() => api(`/tickets/${id}/checklist/${c.id}`, { method: 'PATCH', body: { done: e.target.checked } }))} />
+                <span className="grow">{c.text}</span>
+                <Button variant="quiet" icon small aria-label={`Remove ${c.text}`} onClick={() => run(() => api(`/tickets/${id}/checklist/${c.id}`, { method: 'DELETE' }))}><Icon name="x" /></Button>
+              </div>
+            ))}
+            <form className="row" style={{ marginTop: 10 }} onSubmit={(e) => { e.preventDefault(); if (newItem.trim()) { const t = newItem.trim(); setNewItem(''); void run(() => api(`/tickets/${id}/checklist`, { method: 'POST', body: { text: t } })); } }}>
+              <input className="input" placeholder="Add a step" value={newItem} onChange={(e) => setNewItem(e.target.value)} aria-label="New checklist step" />
+              <Button type="submit" disabled={!newItem.trim()}>Add</Button>
+            </form>
+          </section>
+
+          {active && d.due_at && new Date(d.due_at).getTime() <= Date.now() + 3600_000 && (
+            <section><div className="section-title"><Icon name="snooze" />Remind me again</div>
+              <div className="row wrap" style={{ gap: 8 }}>{[5, 10, 30].map((m) => <button key={m} className="chip" onClick={() => run(async () => { await api(`/tickets/${id}/snooze`, { method: 'POST', body: { minutes: m } }); toast(`I'll remind you in ${m} minutes`); })}>In {m} min</button>)}</div></section>
+          )}
+
+          <section>
+            <div className="section-title"><Icon name="comment" />Updates</div>
+            <form className="col" onSubmit={(e) => { e.preventDefault(); if (comment.trim()) { const body = comment.trim(); setComment(''); void run(() => api(`/tickets/${id}/comments`, { method: 'POST', body: { body } })); } }}>
+              <textarea className="textarea" style={{ minHeight: 72 }} placeholder="Write an update, e.g. payment failed, retrying at 10:05" value={comment}
+                onChange={(e) => setComment(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.target as HTMLTextAreaElement).form?.requestSubmit(); }} aria-label="Update" />
+              <div><Button type="submit" variant="primary" small disabled={!comment.trim()}>Post update</Button></div>
+            </form>
+            <div className="timeline" style={{ marginTop: 16 }}>
+              {feed.map((f) => (
+                <div className="tl" key={f.key}>
+                  <div className="tl-dot" aria-hidden>{f.kind === 'c' ? <Icon name="comment" style={{ width: 14, height: 14 }} /> : <Icon name="clock" style={{ width: 14, height: 14 }} />}</div>
+                  <div className="tl-body">
+                    {f.kind === 'c' ? <><span className="who">{f.who}</span><span className="when">{fmtStamp(f.at, tz)}</span><div className="tl-comment">{linkify(f.text)}</div></>
+                      : <div className="tl-event">{f.text}<span className="when" style={{ marginLeft: 6, color: 'var(--ink-3)' }}>{fmtStamp(f.at, tz)}</span></div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
       </aside>
     </>
   );
-}
-
-const Prop = ({ label, children }: { label: string; children: React.ReactNode }) => <div><div className="prop-label">{label}</div>{children}</div>;
-
-function toLocal(patch: Record<string, unknown>) {
-  const map: Record<string, string> = { assigneeId: 'assignee_id', statusId: 'status_id', sprintId: 'sprint_id', storyPoints: 'story_points', dueAt: 'due_at' };
-  return Object.fromEntries(Object.entries(patch).map(([k, v]) => [map[k] ?? k, v]));
-}
-
-function merge(d: Detail) {
-  const items = [
-    ...d.comments.map((c) => ({ ...c, kind: 'comment' as const })),
-    ...d.activity.filter((a) => a.action !== 'commented').map((a) => ({ ...a, kind: 'event' as const })),
-  ];
-  return items.sort((a, b) => +new Date(b.created_at) - +new Date(a.created_at));
 }

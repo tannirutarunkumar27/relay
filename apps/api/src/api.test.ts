@@ -1,19 +1,27 @@
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { FastifyInstance } from 'fastify';
 import { buildServer } from './server.js';
 import { migrate } from './migrate.js';
 import { pool } from './db.js';
 import { redis } from './redis.js';
+import { config } from './config.js';
+import { hashPassword } from './auth.js';
+import { sendDueReminders } from './reminders.js';
+import { markMissed } from './tickets.js';
 
 let app: FastifyInstance;
 const run = Date.now().toString(36);
+const PW = 'correct-horse-battery';
 const auth = (t: string) => ({ authorization: `Bearer ${t}` });
+const inHours = (h: number) => new Date(Date.now() + h * 3600_000).toISOString();
 
-async function register(name: string) {
-  const r = await app.inject({ method: 'POST', url: '/api/v1/auth/register',
-    payload: { email: `${name}-${run}@test.dev`, name, password: 'password123', orgName: `${name} org` } });
-  expect(r.statusCode).toBe(201);
-  return r.json() as { token: string; user: { id: string }; orgs: { id: string }[] };
+async function makeUser(name: string, role: 'admin' | 'user' = 'user') {
+  const username = `${name}-${run}`;
+  const { rows } = await pool.query(
+    "insert into users (username, name, role, password_hash) values ($1,$2,$3,$4) returning id", [username, name, role, await hashPassword(PW)]);
+  const r = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username, password: PW } });
+  expect(r.statusCode).toBe(200);
+  return { id: rows[0].id as string, username, token: r.json().token as string };
 }
 
 beforeAll(async () => {
@@ -23,105 +31,237 @@ beforeAll(async () => {
 });
 afterAll(async () => { await app.close(); await pool.end(); redis.disconnect(); });
 
-describe('Relay API', () => {
-  let alice: Awaited<ReturnType<typeof register>>;
-  let projectId: string;
+describe('Relay Personal API', () => {
+  let alice: Awaited<ReturnType<typeof makeUser>>;
+  let bob: Awaited<ReturnType<typeof makeUser>>;
+  let admin: Awaited<ReturnType<typeof makeUser>>;
   let ticket: any;
 
-  it('registers and authenticates', async () => {
-    alice = await register('alice');
-    const me = await app.inject({ url: '/api/v1/me', headers: auth(alice.token) });
-    expect(me.json().orgs[0].role).toBe('owner');
-    expect((await app.inject({ url: '/api/v1/me' })).statusCode).toBe(401);
-    const bad = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { email: `alice-${run}@test.dev`, password: 'nope' } });
+  it('logs in with username/password and rejects bad credentials', async () => {
+    alice = await makeUser('alice');
+    bob = await makeUser('bob');
+    admin = await makeUser('boss', 'admin');
+    const bad = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: alice.username, password: 'nope-nope-nope' } });
     expect(bad.statusCode).toBe(401);
+    const ghost = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'nobody-here', password: PW } });
+    expect(ghost.statusCode).toBe(401);
+    expect(ghost.json().message).toBe(bad.json().message); // no user enumeration
+    expect((await app.inject({ url: '/api/v1/tickets' })).statusCode).toBe(401);
   });
 
-  it('creates a project with a default workflow and SLA', async () => {
-    const r = await app.inject({ method: 'POST', url: `/api/v1/orgs/${alice.orgs[0].id}/projects`, headers: auth(alice.token),
-      payload: { key: 'WEB', name: 'Website' } });
+  it('creates tickets with per-user numbering, checklist and default reminders', async () => {
+    const r = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: {
+      title: 'Book Tatkal AC ticket', category: 'travel', priority: 'urgent', dueAt: inHours(30),
+      description: 'Hyderabad → Delhi', checklist: ['IRCTC login ready', 'Passenger list saved'] } });
     expect(r.statusCode).toBe(201);
-    projectId = r.json().id;
-    const p = (await app.inject({ url: `/api/v1/projects/${projectId}`, headers: auth(alice.token) })).json();
-    expect(p.statuses.map((s: any) => s.name)).toEqual(['Backlog', 'To Do', 'In Progress', 'In Review', 'Done']);
-    expect(p.sla).toHaveLength(4);
+    ticket = r.json();
+    expect(ticket.key).toBe('TKT-1');
+    expect(ticket.phase).toBe('open');
+    expect(ticket.checklist_total).toBe(2);
+    expect(ticket.remind_before).toEqual([1440, 60, 10, 0]);
+    const second = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Pay electricity bill' } });
+    expect(second.json().key).toBe('TKT-2');
+    const bobFirst = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(bob.token), payload: { title: 'Bob private task' } });
+    expect(bobFirst.json().key).toBe('TKT-1'); // numbering is per user
+    const { rows } = await pool.query('select offset_min from reminders where ticket_id = $1 order by offset_min desc', [ticket.id]);
+    expect(rows.map((x) => x.offset_min)).toEqual([1440, 60, 10, 0]);
   });
 
-  it('creates tickets idempotently with sequential keys', async () => {
-    const headers = { ...auth(alice.token), 'idempotency-key': `k-${run}` };
-    const payload = { title: 'Login button broken', type: 'bug', priority: 'urgent', labels: ['Frontend', 'frontend'] };
-    const a = await app.inject({ method: 'POST', url: `/api/v1/projects/${projectId}/tickets`, headers, payload });
-    const b = await app.inject({ method: 'POST', url: `/api/v1/projects/${projectId}/tickets`, headers, payload });
-    expect(a.statusCode).toBe(201);
-    ticket = a.json();
-    expect(b.json().id).toBe(ticket.id); // replay, not a duplicate
-    expect(ticket.key).toBe('WEB-1');
-    expect(ticket.labels).toEqual(['frontend']);
-    expect(ticket.sla_due_at).toBeTruthy();
-    const c = await app.inject({ method: 'POST', url: `/api/v1/projects/${projectId}/tickets`, headers: auth(alice.token), payload: { title: 'Second' } });
-    expect(c.json().key).toBe('WEB-2');
-  });
-
-  it('rejects invalid input with a validation envelope', async () => {
-    const r = await app.inject({ method: 'POST', url: `/api/v1/projects/${projectId}/tickets`, headers: auth(alice.token), payload: { title: '' } });
+  it('validates input', async () => {
+    const r = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: '', linkUrl: 'javascript:alert(1)' } });
     expect(r.statusCode).toBe(400);
-    expect(r.json().details[0].path).toBe('title');
+    expect(r.json().details.map((d: any) => d.path)).toEqual(expect.arrayContaining(['title']));
   });
 
-  it('enforces optimistic concurrency', async () => {
-    const ok = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token),
-      payload: { title: 'Login button broken on Safari', version: ticket.version } });
+  it('moves through phases, stamping done/closed times and reopening cleanly', async () => {
+    const patch = (payload: object) => app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token), payload });
+    let t = (await patch({ phase: 'in_progress' })).json();
+    expect(t.phase).toBe('in_progress');
+    t = (await patch({ phase: 'done' })).json();
+    expect(t.done_at).toBeTruthy();
+    expect(t.closed_at).toBeNull();
+    const pending = await pool.query('select count(*)::int as n from reminders where ticket_id = $1 and sent_at is null', [ticket.id]);
+    expect(pending.rows[0].n).toBe(0); // done tickets stop reminding
+    t = (await patch({ phase: 'closed' })).json();
+    expect(t.closed_at).toBeTruthy();
+    t = (await patch({ phase: 'open' })).json();
+    expect(t.done_at).toBeNull();
+    expect(t.closed_at).toBeNull();
+    const again = await pool.query('select count(*)::int as n from reminders where ticket_id = $1 and sent_at is null', [ticket.id]);
+    expect(again.rows[0].n).toBe(4); // reopening re-arms reminders
+    ticket = t;
+  });
+
+  it('rejects stale edits with 409 (optimistic concurrency)', async () => {
+    const ok = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token), payload: { title: 'Book Tatkal AC (Rajdhani)', version: ticket.version } });
     expect(ok.statusCode).toBe(200);
-    expect(ok.json().version).toBe(ticket.version + 1);
-    const stale = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token),
-      payload: { priority: 'low', version: ticket.version } });
+    const stale = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token), payload: { priority: 'low', version: ticket.version } });
     expect(stale.statusCode).toBe(409);
-    expect(stale.json().details.currentVersion).toBe(ticket.version + 1);
+    ticket = ok.json();
   });
 
-  it('moves across the board and sets resolved_at on done', async () => {
-    const p = (await app.inject({ url: `/api/v1/projects/${projectId}`, headers: auth(alice.token) })).json();
-    const done = p.statuses.find((s: any) => s.category === 'done');
-    const r = await app.inject({ method: 'POST', url: `/api/v1/tickets/${ticket.id}/move`, headers: auth(alice.token), payload: { statusId: done.id } });
-    expect(r.json().status_category).toBe('done');
-    expect(r.json().resolved_at).toBeTruthy();
-    const detail = (await app.inject({ url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token) })).json();
-    expect(detail.activity.map((a: any) => a.action)).toContain('transitioned');
+  it('keeps checklist, comments and an activity trail on the ticket', async () => {
+    await app.inject({ method: 'POST', url: `/api/v1/tickets/${ticket.id}/comments`, headers: auth(alice.token), payload: { body: 'Tatkal opens at 10:00 sharp' } });
+    const d = (await app.inject({ url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token) })).json();
+    expect(d.comments[0].body).toContain('10:00');
+    const item = d.checklist[0];
+    const toggled = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}/checklist/${item.id}`, headers: auth(alice.token), payload: { done: true } });
+    expect(toggled.json().done).toBe(true);
+    const actions = d.activity.map((a: any) => a.action);
+    expect(actions).toEqual(expect.arrayContaining(['created', 'phase', 'updated', 'commented']));
   });
 
-  it('searches with RQL and paginates', async () => {
-    const org = alice.orgs[0].id;
-    const q = encodeURIComponent('is:resolved label:frontend safari');
-    const r = await app.inject({ url: `/api/v1/orgs/${org}/tickets?q=${q}`, headers: auth(alice.token) });
-    expect(r.json().items.map((t: any) => t.key)).toEqual(['WEB-1']);
-    const page = (await app.inject({ url: `/api/v1/orgs/${org}/tickets?limit=1`, headers: auth(alice.token) })).json();
-    expect(page.items).toHaveLength(1);
-    const page2 = (await app.inject({ url: `/api/v1/orgs/${org}/tickets?limit=1&cursor=${page.nextCursor}`, headers: auth(alice.token) })).json();
-    expect(page2.items[0].id).not.toBe(page.items[0].id);
-    const bad = await app.inject({ url: `/api/v1/orgs/${org}/tickets?q=bogus:1`, headers: auth(alice.token) });
-    expect(bad.statusCode).toBe(400);
+  it('keeps every user’s tickets private', async () => {
+    for (const [method, url, payload] of [
+      ['GET', `/api/v1/tickets/${ticket.id}`, undefined],
+      ['PATCH', `/api/v1/tickets/${ticket.id}`, { title: 'hijack' }],
+      ['DELETE', `/api/v1/tickets/${ticket.id}`, undefined],
+      ['POST', `/api/v1/tickets/${ticket.id}/comments`, { body: 'hi' }],
+      ['POST', `/api/v1/tickets/${ticket.id}/snooze`, { minutes: 5 }],
+    ] as const) {
+      const r = await app.inject({ method, url, headers: auth(bob.token), payload });
+      expect(r.statusCode, `${method} ${url}`).toBe(404);
+    }
+    const list = (await app.inject({ url: '/api/v1/tickets', headers: auth(bob.token) })).json().items;
+    expect(list.every((t: any) => t.title === 'Bob private task')).toBe(true);
+    // not even admins can read other people's tickets
+    expect((await app.inject({ url: `/api/v1/tickets/${ticket.id}`, headers: auth(admin.token) })).statusCode).toBe(404);
   });
 
-  it('serves the dashboard', async () => {
-    const r = await app.inject({ url: `/api/v1/orgs/${alice.orgs[0].id}/dashboard?projectId=${projectId}`, headers: auth(alice.token) });
+  it('summarises what is due and filters the list', async () => {
+    await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Already late', dueAt: inHours(-3) } });
+    const s = (await app.inject({ url: '/api/v1/tickets/summary', headers: auth(alice.token) })).json();
+    expect(s.missed).toBe(1);
+    expect(s.next.title).toContain('Book Tatkal');
+    const missedList = (await app.inject({ url: '/api/v1/tickets?due=missed', headers: auth(alice.token) })).json().items;
+    expect(missedList.map((t: any) => t.title)).toEqual(['Already late']);
+    const found = (await app.inject({ url: `/api/v1/tickets?q=${encodeURIComponent('electricity')}`, headers: auth(alice.token) })).json().items;
+    expect(found).toHaveLength(1);
+  });
+
+  it('snoozes by scheduling an extra reminder', async () => {
+    const r = await app.inject({ method: 'POST', url: `/api/v1/tickets/${ticket.id}/snooze`, headers: auth(alice.token), payload: { minutes: 15 } });
     expect(r.statusCode).toBe(200);
-    expect(r.json().totals.resolved).toBe(1);
-    expect(r.json().trend).toHaveLength(30);
+    const { rows } = await pool.query('select fire_at from reminders where ticket_id = $1 and offset_min = -15', [ticket.id]);
+    expect(new Date(rows[0].fire_at).getTime() - Date.now()).toBeGreaterThan(14 * 60_000);
   });
 
-  it('isolates tenants', async () => {
-    const mallory = await register('mallory');
-    const h = auth(mallory.token);
-    expect((await app.inject({ url: `/api/v1/tickets/${ticket.id}`, headers: h })).statusCode).toBe(403);
-    expect((await app.inject({ url: `/api/v1/projects/${projectId}/board`, headers: h })).statusCode).toBe(403);
-    expect((await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: h, payload: { title: 'x' } })).statusCode).toBe(403);
-    // Cannot assign a ticket to someone outside the org
-    const r = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${ticket.id}`, headers: auth(alice.token), payload: { assigneeId: mallory.user.id } });
-    expect(r.statusCode).toBe(400);
+  it('sends due reminder emails once, and skips quietly without an address', async () => {
+    const mine = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(bob.token), payload: { title: 'Submit scholarship form', dueAt: inHours(1), remindBefore: [60] } });
+    const bt = mine.json();
+    await pool.query("update reminders set fire_at = now() - interval '1 minute' where ticket_id = $1", [bt.id]);
+    // no reminder email set -> skipped, not retried forever
+    config.RESEND_API_KEY = 're_test';
+    const first = await sendDueReminders();
+    expect(first.skipped).toBeGreaterThanOrEqual(1);
+    const sentFetch = vi.fn(async () => new Response('{}', { status: 200 }));
+    vi.stubGlobal('fetch', sentFetch);
+    // an address alone is not enough: email reminders are opt-in
+    await app.inject({ method: 'PATCH', url: '/api/v1/me', headers: auth(bob.token), payload: { reminderEmail: 'bob@example.com' } });
+    await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${bt.id}`, headers: auth(bob.token), payload: { remindBefore: [45] } });
+    await pool.query("update reminders set fire_at = now() - interval '1 minute' where ticket_id = $1", [bt.id]);
+    expect((await sendDueReminders()).sent).toBe(0);
+    expect(sentFetch).not.toHaveBeenCalled();
+    await app.inject({ method: 'PATCH', url: '/api/v1/me', headers: auth(bob.token), payload: { emailReminders: true } });
+    await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${bt.id}`, headers: auth(bob.token), payload: { remindBefore: [30] } });
+    await pool.query("update reminders set fire_at = now() - interval '1 minute' where ticket_id = $1", [bt.id]);
+    const sent = await sendDueReminders();
+    expect(sent.sent).toBe(1);
+    const body = JSON.parse((sentFetch.mock.calls[0] as any)[1].body);
+    expect(body.to).toEqual(['bob@example.com']);
+    expect(body.subject).toContain('Submit scholarship form');
+    expect((await sendDueReminders()).sent).toBe(0); // idempotent
+    vi.unstubAllGlobals();
+    config.RESEND_API_KEY = '';
   });
 
-  it('writes outbox events transactionally', async () => {
-    const { rows } = await pool.query("select topic from outbox where payload->'ticket'->>'id' = $1 order by id", [ticket.id]);
-    expect(rows.map((r) => r.topic)).toEqual(['ticket.created', 'ticket.updated', 'ticket.updated', 'ticket.status_changed']);
+  it('protects the cron endpoint with a secret', async () => {
+    process.env.CRON_SECRET = 'cron-test-secret';
+    expect((await app.inject({ url: '/api/v1/internal/remind' })).statusCode).toBe(401);
+    expect((await app.inject({ url: '/api/v1/internal/remind', headers: auth('cron-test-secret') })).statusCode).toBe(200);
+  });
+
+  it('lets only admins manage accounts, and disabling takes effect immediately', async () => {
+    expect((await app.inject({ url: '/api/v1/admin/users', headers: auth(alice.token) })).statusCode).toBe(403);
+    const username = `kid-${run}`;
+    const created = await app.inject({ method: 'POST', url: '/api/v1/admin/users', headers: auth(admin.token), payload: { username, name: 'Kid' } });
+    expect(created.statusCode).toBe(201);
+    const { user, temporaryPassword } = created.json();
+    expect(temporaryPassword).toHaveLength(16);
+    const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username, password: temporaryPassword } });
+    expect(login.statusCode).toBe(200);
+    const kidToken = login.json().token;
+    expect((await app.inject({ url: '/api/v1/tickets', headers: auth(kidToken) })).statusCode).toBe(200);
+    await app.inject({ method: 'PATCH', url: `/api/v1/admin/users/${user.id}`, headers: auth(admin.token), payload: { isActive: false } });
+    expect((await app.inject({ url: '/api/v1/tickets', headers: auth(kidToken) })).statusCode).toBe(401);
+    const self = await app.inject({ method: 'PATCH', url: `/api/v1/admin/users/${admin.id}`, headers: auth(admin.token), payload: { isActive: false } });
+    expect(self.statusCode).toBe(400);
+    const reset = await app.inject({ method: 'POST', url: `/api/v1/admin/users/${user.id}/reset-password`, headers: auth(admin.token) });
+    expect(reset.json().temporaryPassword).toBeTruthy();
+  });
+
+  it('lets a user change their own password', async () => {
+    const wrong = await app.inject({ method: 'POST', url: '/api/v1/me/password', headers: auth(bob.token), payload: { current: 'wrong-wrong-wrong', next: 'a-brand-new-passphrase' } });
+    expect(wrong.statusCode).toBe(400);
+    const ok = await app.inject({ method: 'POST', url: '/api/v1/me/password', headers: auth(bob.token), payload: { current: PW, next: 'a-brand-new-passphrase' } });
+    expect(ok.statusCode).toBe(200);
+    const login = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: bob.username, password: 'a-brand-new-passphrase' } });
+    expect(login.statusCode).toBe(200);
+  });
+
+  it('lets anyone sign up, as a plain user with private tickets', async () => {
+    const username = `newbie-${run}`;
+    const weak = await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { username, name: 'Newbie', password: 'short' } });
+    expect(weak.statusCode).toBe(400);
+    const ok = await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { username, name: 'Newbie', password: 'a-long-enough-pass', role: 'admin' } });
+    expect(ok.statusCode).toBe(201);
+    expect(ok.json().user.role).toBe('user'); // can't self-register as admin
+    const dup = await app.inject({ method: 'POST', url: '/api/v1/auth/register', payload: { username, name: 'Again', password: 'a-long-enough-pass' } });
+    expect(dup.statusCode).toBe(409);
+    const list = (await app.inject({ url: '/api/v1/tickets', headers: auth(ok.json().token) })).json().items;
+    expect(list).toEqual([]);
+    expect((await app.inject({ url: '/api/v1/admin/users', headers: auth(ok.json().token) })).statusCode).toBe(403);
+  });
+
+  it('marks a ticket Missed once its deadline passes, and clears it with a new deadline or by finishing it', async () => {
+    const mk = async (extra: object) => (await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Missed demo', ...extra } })).json();
+    const late = await mk({ dueAt: inHours(-2) });
+    expect(late.is_missed).toBe(true);
+    expect(late.late_minutes).toBeGreaterThanOrEqual(119);
+    const fine = await mk({ dueAt: inHours(5) });
+    expect(fine.is_missed).toBe(false);
+    expect(fine.late_minutes).toBeNull();
+
+    expect(await markMissed(pool)).toBeGreaterThanOrEqual(1);
+    expect(await markMissed(pool)).toBe(0); // idempotent
+    const detail = (await app.inject({ url: `/api/v1/tickets/${late.id}`, headers: auth(alice.token) })).json();
+    expect(detail.missed_at).toBeTruthy();
+    expect(detail.activity.filter((a: any) => a.action === 'missed')).toHaveLength(1);
+    const byPhase = (await app.inject({ url: '/api/v1/tickets?phase=missed', headers: auth(alice.token) })).json().items;
+    expect(byPhase.map((t: any) => t.id)).toContain(late.id);
+
+    const moved = (await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${late.id}`, headers: auth(alice.token), payload: { dueAt: inHours(3) } })).json();
+    expect(moved.is_missed).toBe(false);
+    expect(moved.missed_at).toBeNull();
+
+    const finished = await mk({ dueAt: inHours(-1) });
+    await markMissed(pool);
+    const done = (await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${finished.id}`, headers: auth(alice.token), payload: { phase: 'done' } })).json();
+    expect(done.is_missed).toBe(false);
+    expect(done.missed_at).toBeNull();
+  });
+
+  it('deletes and restores tickets, and only for their owner', async () => {
+    const t = (await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Delete me', dueAt: inHours(4) } })).json();
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/tickets/${t.id}`, headers: auth(alice.token) })).statusCode).toBe(204);
+    expect((await app.inject({ url: `/api/v1/tickets/${t.id}`, headers: auth(alice.token) })).statusCode).toBe(404);
+    const gone = await pool.query('select count(*)::int as n from reminders where ticket_id = $1 and sent_at is null', [t.id]);
+    expect(gone.rows[0].n).toBe(0);
+    expect((await app.inject({ method: 'POST', url: `/api/v1/tickets/${t.id}/restore`, headers: auth(bob.token) })).statusCode).toBe(404);
+    const back = await app.inject({ method: 'POST', url: `/api/v1/tickets/${t.id}/restore`, headers: auth(alice.token) });
+    expect(back.statusCode).toBe(200);
+    expect(back.json().title).toBe('Delete me');
+    const rearmed = await pool.query('select count(*)::int as n from reminders where ticket_id = $1 and sent_at is null', [t.id]);
+    expect(rearmed.rows[0].n).toBeGreaterThan(0);
   });
 });

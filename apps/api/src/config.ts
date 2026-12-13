@@ -12,7 +12,9 @@ const schema = z.object({
   JWT_TTL: z.string().default('12h'),
   CORS_ORIGIN: z.string().default('http://localhost:5173'),
   RATE_LIMIT_PER_MIN: z.coerce.number().default(600),
-  WORKER_BATCH: z.coerce.number().default(100),
+  RESEND_API_KEY: z.string().default(''),          // email reminders (Resend); empty = email disabled
+  REMINDER_FROM: z.string().default('Relay <onboarding@resend.dev>'),
+  APP_URL: z.string().default('https://relay-tickets.vercel.app'),
 });
 
 export const config = schema.parse(process.env);

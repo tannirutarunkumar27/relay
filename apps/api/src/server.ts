@@ -2,7 +2,6 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import helmet from '@fastify/helmet';
 import rateLimit from '@fastify/rate-limit';
-import websocket from '@fastify/websocket';
 import client from 'prom-client';
 import { randomUUID } from 'node:crypto';
 import { config } from './config.js';
@@ -10,17 +9,12 @@ import { pool } from './db.js';
 import { HttpError } from './errors.js';
 import { hasRedis, redis } from './redis.js';
 import authRoutes from './routes/auth.js';
-import orgRoutes from './routes/orgs.js';
+import adminRoutes from './routes/admin.js';
 import ticketRoutes from './routes/tickets.js';
-import insightRoutes from './routes/insights.js';
-import realtimeRoutes from './routes/realtime.js';
 import internalRoutes from './routes/internal.js';
-import { waitUntil } from '@vercel/functions';
-import { drain, scanSla } from './jobs.js';
 
 declare module 'fastify' { interface FastifyInstance { db: typeof pool } }
 
-const serverless = !!process.env.VERCEL; // no persistent connections / background worker
 client.collectDefaultMetrics({ prefix: 'relay_' });
 const httpHist = new client.Histogram({
   name: 'relay_http_request_duration_seconds', help: 'HTTP latency',
@@ -43,21 +37,8 @@ export async function buildServer() {
     keyGenerator: (req) => (req.headers.authorization?.slice(-24) ?? req.ip),
     skipOnError: true,
   });
-  if (!serverless) await app.register(websocket);
 
   app.addHook('onSend', async (req, reply) => { reply.header('x-request-id', req.id); });
-  // Serverless has no always-on worker: after any write, relay the outbox in the background of this invocation
-  // (automations, notifications, webhooks run within seconds). A scheduled call to /internal/drain is the safety net.
-  if (serverless) {
-    let lastSlaScan = 0;
-    app.addHook('onResponse', async (req) => {
-      if (req.method === 'GET' || req.method === 'OPTIONS') return;
-      waitUntil((async () => {
-        await drain();
-        if (Date.now() - lastSlaScan > 30_000) { lastSlaScan = Date.now(); await scanSla(); } // no cron here: piggyback the SLA scan
-      })().catch((e) => req.log.error(e)));
-    });
-  }
   app.addHook('onResponse', async (req, reply) => {
     httpHist.labels(req.method, req.routeOptions.url ?? 'unknown', String(reply.statusCode)).observe(reply.elapsedTime / 1000);
   });
@@ -90,10 +71,8 @@ export async function buildServer() {
 
   await app.register(async (api) => {
     await api.register(authRoutes);
-    await api.register(orgRoutes);
+    await api.register(adminRoutes);
     await api.register(ticketRoutes);
-    await api.register(insightRoutes);
-    if (!serverless) await api.register(realtimeRoutes);
     await api.register(internalRoutes);
   }, { prefix: '/api/v1' });
 

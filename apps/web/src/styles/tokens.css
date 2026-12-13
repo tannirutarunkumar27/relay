@@ -1,111 +1,50 @@
-/* ==========================================================================
-   Relay Design Tokens — v1.0
-   Tier 1: primitives (raw scales) · Tier 2: semantic (what components use)
-   Components must only reference semantic tokens. See docs/DESIGN_SYSTEM.md
-   ========================================================================== */
+/* Relay design tokens. Components use only the semantic names below (--bg, --ink, --brand, --late …). */
 :root {
-  /* ---- Primitives: color ---- */
-  --indigo-50: #f0f0ff; --indigo-100: #e1e1fd; --indigo-200: #c6c6fb; --indigo-400: #8b8bf0;
-  --indigo-500: #6e6ee6; --indigo-600: #5b5bd6; --indigo-700: #4a4ab8; --indigo-900: #24245e;
-  --gray-0: #ffffff; --gray-25: #fbfbfc; --gray-50: #f6f6f8; --gray-100: #eeeef1; --gray-200: #e1e1e6;
-  --gray-300: #cdcdd5; --gray-400: #a3a3b0; --gray-500: #7c7c8a; --gray-600: #5d5d6b; --gray-700: #43434e;
-  --gray-800: #2a2a32; --gray-850: #202027; --gray-900: #18181d; --gray-950: #111115;
-  --red-500: #e5484d; --red-100: #ffe8e8; --orange-500: #f76b15; --orange-100: #ffefe3;
-  --amber-500: #e5a000; --amber-100: #fff5d6; --green-500: #30a46c; --green-100: #e3f6ec;
-  --blue-500: #0090ff; --blue-100: #e1f0ff; --violet-500: #8e4ec6; --violet-100: #f3e8fc;
-  --teal-500: #12a594; --teal-100: #e0f5f2;
+  --font-display: 'Bricolage Grotesque', 'Noto Sans Telugu', 'Nirmala UI', system-ui, sans-serif;
+  --font-body: 'Instrument Sans', 'Noto Sans Telugu', 'Nirmala UI', system-ui, -apple-system, 'Segoe UI', sans-serif;
+  --font-digits: 'JetBrains Mono', ui-monospace, 'SF Mono', Menlo, monospace;
 
-  /* ---- Typography ---- */
-  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
-  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
-  --text-xs: 0.6875rem;  /* 11 */ --text-sm: 0.8125rem; /* 13 */ --text-md: 0.875rem; /* 14 */
-  --text-lg: 1rem;       /* 16 */ --text-xl: 1.25rem;   /* 20 */ --text-2xl: 1.625rem; /* 26 */
-  --weight-regular: 400; --weight-medium: 500; --weight-semibold: 600; --weight-bold: 700;
-  --leading-tight: 1.25; --leading-normal: 1.5;
+  --text-sm: 0.875rem; --text-md: 1rem; --text-lg: 1.125rem; --text-xl: 1.5rem; --text-2xl: 2.25rem;
+  --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px; --space-5: 24px; --space-6: 32px; --space-7: 48px;
+  --radius-sm: 6px; --radius-md: 10px; --radius-lg: 16px; --radius-pill: 999px;
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --rail-w: 76px; --tabbar-h: 64px;
 
-  /* ---- Spacing (4px base) ---- */
-  --space-0: 0; --space-1: 4px; --space-2: 8px; --space-3: 12px; --space-4: 16px;
-  --space-5: 20px; --space-6: 24px; --space-8: 32px; --space-10: 40px; --space-12: 48px;
-
-  /* ---- Radius / border ---- */
-  --radius-sm: 4px; --radius-md: 6px; --radius-lg: 10px; --radius-xl: 14px; --radius-full: 999px;
-  --border-width: 1px;
-
-  /* ---- Motion ---- */
-  --duration-fast: 100ms; --duration-base: 160ms; --duration-slow: 260ms;
-  --ease-standard: cubic-bezier(0.2, 0, 0, 1); --ease-emphasized: cubic-bezier(0.3, 0, 0, 1.2);
-
-  /* ---- Layout ---- */
-  --sidebar-width: 240px; --topbar-height: 52px; --drawer-width: 640px; --z-drawer: 40; --z-modal: 50; --z-toast: 60;
-
-  /* ---- Semantic: light theme ---- */
-  --color-bg: var(--gray-25);
-  --color-bg-subtle: var(--gray-50);
-  --color-surface: var(--gray-0);
-  --color-surface-raised: var(--gray-0);
-  --color-surface-hover: var(--gray-100);
-  --color-surface-selected: var(--indigo-50);
-  --color-border: var(--gray-200);
-  --color-border-strong: var(--gray-300);
-  --color-text: var(--gray-900);
-  --color-text-muted: var(--gray-600);
-  --color-text-subtle: var(--gray-500);
-  --color-text-inverse: var(--gray-0);
-  --color-text-on-fill: #ffffff;   /* text on saturated fills (avatars, type icons, chips) in both themes */
-  --color-accent: var(--indigo-600);
-  --color-accent-hover: var(--indigo-700);
-  --color-accent-subtle: var(--indigo-100);
-  --color-accent-text: var(--indigo-700);
-  --color-focus-ring: color-mix(in srgb, var(--indigo-500) 45%, transparent);
-  --color-danger: var(--red-500);   --color-danger-subtle: var(--red-100);
-  --color-warning: var(--amber-500); --color-warning-subtle: var(--amber-100);
-  --color-success: var(--green-500); --color-success-subtle: var(--green-100);
-  --color-info: var(--blue-500);    --color-info-subtle: var(--blue-100);
-  /* Domain semantics */
-  --color-priority-urgent: var(--red-500); --color-priority-high: var(--orange-500);
-  --color-priority-medium: var(--amber-500); --color-priority-low: var(--gray-400);
-  --color-type-bug: var(--red-500); --color-type-story: var(--green-500); --color-type-task: var(--blue-500);
-  --color-type-epic: var(--violet-500); --color-type-incident: var(--orange-500); --color-type-request: var(--teal-500);
-  --color-status-todo: var(--gray-400); --color-status-in_progress: var(--blue-500); --color-status-done: var(--green-500);
-  /* Elevation */
-  --shadow-sm: 0 1px 2px rgb(16 16 24 / 0.06);
-  --shadow-md: 0 2px 8px rgb(16 16 24 / 0.08), 0 1px 2px rgb(16 16 24 / 0.06);
-  --shadow-lg: 0 12px 32px rgb(16 16 24 / 0.14), 0 2px 6px rgb(16 16 24 / 0.08);
-  --overlay: rgb(16 16 24 / 0.32);
+  /* light */
+  --bg: #F4F6FA;          /* mist */
+  --surface: #FFFFFF;
+  --surface-2: #ECEFF6;
+  --line: #E0E5EF;
+  --line-strong: #C6CEDE;
+  --ink: #0F1B33;         /* navy ink */
+  --ink-2: #435069;
+  --ink-3: #6E7A93;
+  --brand: #3D4CF5;       /* ultramarine */
+  --brand-strong: #2D3BD6;
+  --brand-soft: #E6E9FF;
+  --on-brand: #FFFFFF;
+  --late: #E23B22;        /* vermilion: only for lateness */
+  --late-soft: #FDE8E4;
+  --soon: #A85F00;        /* amber text */
+  --soon-soft: #FFF1D1;
+  --go: #0B8A5F;
+  --go-soft: #DCF4EA;
+  --board: #101B33;       /* departure-board tiles */
+  --board-ink: #F4F6FA;
+  --shadow: 0 1px 2px rgb(15 27 51 / 0.06), 0 8px 24px rgb(15 27 51 / 0.07);
+  --shadow-lg: 0 24px 64px rgb(15 27 51 / 0.22);
+  --scrim: rgb(15 27 51 / 0.4);
   color-scheme: light;
 }
-
 [data-theme='dark'] {
-  --color-bg: var(--gray-950);
-  --color-bg-subtle: var(--gray-900);
-  --color-surface: var(--gray-900);
-  --color-surface-raised: var(--gray-850);
-  --color-surface-hover: var(--gray-800);
-  --color-surface-selected: color-mix(in srgb, var(--indigo-600) 22%, var(--gray-900));
-  --color-border: var(--gray-800);
-  --color-border-strong: var(--gray-700);
-  --color-text: #ededf0;
-  --color-text-muted: var(--gray-400);
-  --color-text-subtle: var(--gray-500);
-  --color-accent: var(--indigo-500);
-  --color-accent-hover: var(--indigo-400);
-  --color-accent-subtle: color-mix(in srgb, var(--indigo-600) 25%, transparent);
-  --color-accent-text: var(--indigo-200);
-  --color-danger-subtle: color-mix(in srgb, var(--red-500) 18%, transparent);
-  --color-warning-subtle: color-mix(in srgb, var(--amber-500) 18%, transparent);
-  --color-success-subtle: color-mix(in srgb, var(--green-500) 18%, transparent);
-  --color-info-subtle: color-mix(in srgb, var(--blue-500) 18%, transparent);
-  --shadow-sm: 0 1px 2px rgb(0 0 0 / 0.4);
-  --shadow-md: 0 2px 8px rgb(0 0 0 / 0.45);
-  --shadow-lg: 0 16px 40px rgb(0 0 0 / 0.55);
-  --overlay: rgb(0 0 0 / 0.55);
+  --bg: #0B1222; --surface: #121B30; --surface-2: #1A2540; --line: #25314D; --line-strong: #364466;
+  --ink: #E8ECF6; --ink-2: #A3AECA; --ink-3: #7B88A8;
+  --brand: #8089FF; --brand-strong: #99A1FF; --brand-soft: #1F2757; --on-brand: #0B1222;
+  --late: #FF7B64; --late-soft: #3A1B1B; --soon: #F5B83D; --soon-soft: #38290C; --go: #3DD6A0; --go-soft: #0E3328;
+  --board: #070C18; --board-ink: #E8ECF6;
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.35);
+  --shadow-lg: 0 24px 64px rgb(0 0 0 / 0.6);
+  --scrim: rgb(0 0 0 / 0.6);
   color-scheme: dark;
 }
-
-@media (prefers-reduced-motion: reduce) {
-  :root { --duration-fast: 0ms; --duration-base: 0ms; --duration-slow: 0ms; }
-}
-
-/* Chart series (validated with dataviz validate_palette.js: CVD ΔE 25.5 light / 23.2 dark, contrast ≥ 3:1) */
-:root { --chart-created: #5b5bd6; --chart-resolved: #30a46c; }
-[data-theme='dark'] { --chart-created: #6e6ee6; --chart-resolved: #30a46c; }
+@media (prefers-reduced-motion: reduce) { * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; } }

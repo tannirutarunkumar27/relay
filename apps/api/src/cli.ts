@@ -1,13 +1,23 @@
+import { generatePassword, hashPassword } from './auth.js';
 import { migrate } from './migrate.js';
-import { pool } from './db.js';
+import { one, pool } from './db.js';
 import { redis } from './redis.js';
 
-// Usage: node dist/cli.js migrate|seed   (or: tsx src/cli.ts migrate|seed)
-const cmd = process.argv[2];
+// node dist/cli.js migrate
+// node dist/cli.js create-user <username> <admin|user> "<Full name>" [password]   (prints a generated password once)
+const [cmd, ...args] = process.argv.slice(2);
 try {
   if (cmd === 'migrate') await migrate();
-  else if (cmd === 'seed') await (await import('./seed.js')).seed();
-  else throw new Error('Usage: cli <migrate|seed>');
+  else if (cmd === 'create-user') {
+    const [username, role, name, given] = args;
+    if (!username || !['admin', 'user'].includes(role) || !name) throw new Error('Usage: create-user <username> <admin|user> "<name>" [password]');
+    const password = given ?? generatePassword();
+    await migrate();
+    await one(pool, `insert into users (username, name, role, password_hash) values ($1,$2,$3,$4)
+      on conflict (username) do update set name = excluded.name, role = excluded.role, password_hash = excluded.password_hash, is_active = true`,
+      [username.toLowerCase(), name, role, await hashPassword(password)]);
+    console.log(`${username} (${role}) ready` + (given ? '' : ` — password: ${password}`));
+  } else throw new Error('Usage: cli <migrate|create-user>');
 } catch (e) {
   console.error(e);
   process.exitCode = 1;

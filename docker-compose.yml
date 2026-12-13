@@ -1,4 +1,4 @@
-# One command, whole stack:  docker compose up --build   →  http://localhost:8080  (demo@relay.dev / password123 after `seed`)
+# One command, whole stack:  docker compose up --build   →  http://localhost:8080  (create an account on the login page)
 x-api: &api
   build: { context: ., dockerfile: apps/api/Dockerfile }
   environment: &env
@@ -6,6 +6,8 @@ x-api: &api
     REDIS_URL: redis://redis:6379
     JWT_SECRET: ${JWT_SECRET:-change-me-in-real-deployments-0123456789}
     NODE_ENV: production
+    CRON_SECRET: ${CRON_SECRET:-change-me-cron-secret}
+    # RESEND_API_KEY: re_...   # optional: enables email reminders
     CORS_ORIGIN: http://localhost:8080
   depends_on:
     postgres: { condition: service_healthy }
@@ -29,15 +31,12 @@ services:
     <<: *api
     deploy: { replicas: 2 }          # stateless: scale with `--scale api=N`
     expose: ["4000"]
-  worker:
-    <<: *api
-    command: ["node", "dist/worker.js"]
-    healthcheck: { disable: true }
-  seed:
-    <<: *api
-    profiles: ["seed"]
-    command: ["node", "dist/cli.js", "seed"]
-    restart: "no"
+  reminders:                         # calls the reminder endpoint every minute (emails + "missed" stamping)
+    image: curlimages/curl:8.10.1
+    depends_on: [api]
+    environment: { CRON_SECRET: "${CRON_SECRET:-change-me-cron-secret}" }
+    entrypoint: ["sh", "-c", "while true; do curl -s -H \"authorization: Bearer $$CRON_SECRET\" http://api:4000/api/v1/internal/remind >/dev/null; sleep 60; done"]
+    restart: unless-stopped
   web:
     build: { context: ., dockerfile: apps/web/Dockerfile }
     ports: ["8080:8080"]

@@ -1,3 +1,5 @@
+> **Team edition.** This document describes the earlier multi-tenant team version of Relay (git tag `team-edition`). The current app is the personal ticket tracker described in the README.
+
 # Analytics & BI (Databricks AI/BI)
 
 Relay ships three stable read models in the `analytics` schema (migration `003_analytics_views.sql`):

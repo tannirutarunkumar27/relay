@@ -1,69 +1,48 @@
 # Relay
 
-A fast, keyboard-first ticketing & project-management platform: boards, backlogs & sprints, service-desk SLAs, a JQL-style query language (**RQL**), no-code automations, webhooks, realtime updates and dashboards — built to scale horizontally.
+**Your personal tickets for the real-world deadlines you can't miss.** Book a Tatkal ticket at 10:00, submit a form before the portal closes, pay a bill by Friday: each one is a ticket with a deadline, notes, a checklist, updates and a phase. When the time comes you see it at once, and if you let it pass it turns red as **Missed**.
 
 ## Live demo
 
-**https://relay-tickets.vercel.app** — log in with `demo@relay.dev` / `password123` (seeded demo workspace: boards, sprints, SLAs, automations, dashboards).
+**https://relay-tickets.vercel.app** (create an account on the login page; every account has its own private tickets)
 
-How this demo is deployed (Vercel + Supabase Postgres, free tiers):
-- `deploy/` holds three small files. Vercel's build clones this repo, builds the SPA and bundles the API into a single serverless function (Build Output API), so no source upload or Git integration is needed.
-- The function migrates the database on boot and seeds the demo org (`SEED_DEMO=true`). Redis is disabled (`REDIS_URL=none`, in-memory fallback).
-- Serverless has no always-on worker: the outbox is drained right after each write (`waitUntil`), and the UI polls every ~20 s instead of using WebSockets.
-- It's a public demo with a known login and disposable data. For production use the Docker/Kubernetes setup below, which runs the real worker, Redis and WebSockets.
+## What it does
+- **Tickets like Jira, but just yours:** key (`TKT-12`), title, notes, category, priority, link, deadline (date and time, India time by default), reminders, checklist, comments and a full activity trail. Edit or delete any ticket; delete has Undo.
+- **Phases:** Open, In progress, Done, Closed. If the deadline passes while a ticket is still Open or In progress it becomes **Missed**, shown in red everywhere, until you finish it or set a new deadline.
+- **Focus page:** your next deadline on a live departure-board countdown, then Missed, Today, Tomorrow, This week and Later, with a live "Now" line.
+- **Quick add:** type "Book Tatkal AC tomorrow 10am" and the date, time and category are filled in. Templates for Tatkal AC (10:00), Tatkal Sleeper (11:00), forms and bills.
+- **Alerts when it's time:** a "Due now" banner with sound, a tab title badge and browser notifications (while Relay is open). Optional **email reminders** (off by default) work even when it's closed.
+- **Accounts:** open sign-up; admins can create users, reset passwords and switch accounts off, but never see anyone's tickets.
+- Installable on your phone (PWA), dark mode, keyboard friendly (`n` for a new ticket).
 
-**Stack:** React 19 + Vite · Fastify (Node 22, TypeScript) · PostgreSQL 16 · Redis 7 · Docker / Kubernetes.
-Design docs: [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md) · [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) · [`docs/ANALYTICS.md`](docs/ANALYTICS.md)
+## Stack
+React 19 + Vite · Fastify (Node 22, TypeScript) · PostgreSQL · optional Redis · Vercel serverless or Docker/Kubernetes.
 
-## Quick start
-**Docker (full stack, 2 API replicas + worker):**
-```bash
-docker compose up --build
-docker compose --profile seed run --rm seed     # optional demo data
-# open http://localhost:8080  ·  demo@relay.dev / password123
-```
-**Local dev** (needs Postgres 16 + Redis):
+## Run it
 ```bash
 npm install
-export DATABASE_URL=postgres://postgres@localhost:5432/relay REDIS_URL=redis://localhost:6379
-npm run migrate && npm run seed
-npm run dev          # api :4000, worker, web :5173
-npm test             # RQL unit tests + API integration tests (real DB)
-npm run -w apps/api bench   # query/throughput benchmark (needs a loaded relay_bench DB)
+export DATABASE_URL=postgres://postgres@localhost:5432/relay   # a local Postgres
+npm run migrate -w apps/api
+npm run create-user -w apps/api -- admin admin "Admin"          # prints a generated password once
+npm run dev                                                     # api :4000, web :5173
+npm test
 ```
+Or `docker compose up --build` and open http://localhost:8080.
 
-## Features
-| Area | What's there |
-|---|---|
-| Projects | Software / service-desk / business templates, per-project workflows, WIP limits, SLA policies |
-| Work | Epics → stories/tasks/bugs/incidents/requests, sub-issues, links (blocks/relates/duplicates), labels, points, due dates, watchers |
-| Boards | Drag & drop (optimistic, fractional ranking), sprint & RQL filters, quick-add |
-| Planning | Backlog, sprints (start/complete with carry-over), bulk edit |
-| Search | **RQL** + full-text, saved presets, ⌘K palette |
-| Automation | Rule engine: triggers × RQL conditions × actions (assign, label, priority, transition, comment, notify); loop-safe |
-| SLA | Per-priority targets, breach scanner, breach badges and alerts |
-| Collaboration | Comments, @mentions, notifications (in-app), realtime updates |
-| Integrations | HMAC-signed outbound webhooks |
-| Insight | KPIs, created-vs-resolved, cycle time p50/p90, SLA %, workload, sprint progress |
-| Platform | RBAC, audit trail, optimistic concurrency, idempotent creates, rate limiting, health/metrics |
+### Email reminders (optional)
+Off by default and never required. To turn them on: set `RESEND_API_KEY` on the server, call `GET /api/v1/internal/remind` every minute with `Authorization: Bearer $CRON_SECRET` (compose and Kubernetes do this for you; on Supabase use `pg_cron` + `pg_net`), then each person switches "Email reminders" on in Settings and adds an address. With a free Resend account and no verified domain, mail can only go to the Resend account owner's address.
 
-### RQL cheat-sheet
-```
-status:"In Review",done   priority:urgent,high   -type:epic   assignee:me|none|email   label:api   project:ENG   key:ENG-12
-sprint:active|backlog|"Sprint 14"   is:open|resolved|breached|overdue|unassigned   created>7d   updated<2026-01-01   points>=3
-order:-priority|created|due|sla|points      "free text" searches title/description
-```
+## How the demo is deployed
+`deploy/` holds three small files. Vercel's build clones this repo, builds the web app and bundles the API into one serverless function (Build Output API). The function migrates the database on start. The database is Supabase Postgres; Redis is disabled (`REDIS_URL=none`, in-memory fallback).
 
-## API (v1, JSON, Bearer auth)
-`POST /auth/register|login` · `GET /me` · `GET|POST /orgs/:id/projects|members|webhooks` · `GET /orgs/:id/tickets?q=&cursor=` · `GET /orgs/:id/dashboard`
-`GET /projects/:id[/board]` · `POST /projects/:id/tickets|sprints|statuses|automations` · `GET|PATCH|DELETE /tickets/:id` · `POST /tickets/:id/move|comments|links|watch` · `POST /tickets/bulk`
-`POST /sprints/:id/start|complete` · `GET /notifications` · `WS /ws?token=` · `GET /healthz /readyz /metrics`
-Errors: `{ "error": "code", "message": "…", "details": … }` — `409` on stale `version`, `400` validation, `403` tenant/role.
+## API (v1, JSON, Bearer token)
+`POST /auth/register|login` · `GET|PATCH /me` · `POST /me/password` · `GET|POST /tickets` · `GET /tickets/summary` · `GET|PATCH|DELETE /tickets/:id` · `POST /tickets/:id/restore|snooze|comments|checklist` · `PATCH|DELETE /tickets/:id/checklist/:itemId` · `GET|POST /admin/users` · `PATCH /admin/users/:id` · `POST /admin/users/:id/reset-password` · `GET /internal/remind` (secret) · `GET /healthz /readyz /metrics`.
+Edits carry the ticket `version`; a stale write gets `409` instead of overwriting. Errors look like `{ "error": "code", "message": "…" }`.
 
 ## Repo layout
 ```
-apps/api   Fastify API, worker, RQL compiler, migrations (SQL), tests, benchmark
-apps/web   React SPA (design tokens → components → pages)
-infra      nginx.conf, Kubernetes manifests
-docs       system design, design system, analytics
+apps/api   Fastify API, SQL migrations, tests
+apps/web   React app (design tokens → components → pages)
+deploy     Vercel build files     infra  nginx + Kubernetes     docs  design notes
 ```
+The earlier multi-tenant team version (projects, sprints, SLAs, automations) is kept under the git tag `team-edition`.

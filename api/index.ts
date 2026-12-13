@@ -5,10 +5,9 @@ import { migrate } from '../apps/api/src/migrate.js';
 
 let ready: Promise<FastifyInstance> | undefined;
 
-/** One-time per cold start: migrate (advisory-locked), optionally seed the demo org, then build the Fastify app. */
+/** One-time per cold start: migrate (advisory-locked), then build the Fastify app. */
 async function init() {
   await migrate();
-  if (process.env.SEED_DEMO === 'true') await (await import('../apps/api/src/seed.js')).seed();
   const app = await buildServer();
   await app.ready();
   return app;

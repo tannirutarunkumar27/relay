@@ -1,69 +1,72 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
-import type { Category, Priority, TicketType } from '../api';
+import { PHASE_LABEL, type Category, type Phase } from '../api';
+import { parts } from '../lib/time';
 
-/* ---------- Button ---------- */
-type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & {
-  variant?: 'default' | 'primary' | 'ghost' | 'danger'; size?: 'sm' | 'md' | 'lg'; loading?: boolean; icon?: boolean;
+/* ---------- Icons ---------- */
+const PATHS: Record<string, string> = {
+  plus: '<path d="M12 5v14M5 12h14"/>', check: '<path d="M5 12.5l4.5 4.5L19 7.5"/>', x: '<path d="M6 6l12 12M18 6L6 18"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>', link: '<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0l-3 3A4 4 0 0 0 11 18.7l1-1"/>',
+  comment: '<path d="M4 5h16v11H9l-5 4V5z"/>', trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>', search: '<circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/>',
+  focus: '<circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/>', board: '<rect x="3" y="4" width="5" height="16" rx="1.5"/><rect x="10" y="4" width="5" height="10" rx="1.5"/><rect x="17" y="4" width="4" height="13" rx="1.5"/>',
+  list: '<path d="M8 6h13M8 12h13M8 18h13M3.5 6h.01M3.5 12h.01M3.5 18h.01"/>', gear: '<circle cx="12" cy="12" r="3"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3M4.9 4.9l2.1 2.1M17 17l2.1 2.1M4.9 19.1L7 17M17 7l2.1-2.1"/>',
+  users: '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20c0-3.5 3-5.5 6.5-5.5s6.5 2 6.5 5.5M17 5a3.5 3.5 0 0 1 0 7M21.5 20c0-2.6-1.7-4.3-4-5"/>',
+  out: '<path d="M10 4H5v16h5M15 8l4 4-4 4M19 12H9"/>', sun: '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M5 19l1.5-1.5M17.5 6.5L19 5"/>',
+  moon: '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>', bell: '<path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4l2-2zM10 21h4"/>', flag: '<path d="M5 21V4M5 4h11l-2 4 2 4H5"/>',
+  play: '<path d="M7 4.5l12 7.5-12 7.5v-15z"/>', snooze: '<path d="M5 6h6L5 12h6M13 12h6l-6 6h6"/>', copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"/>',
+  train: '<rect x="5" y="3" width="14" height="14" rx="3"/><path d="M5 11h14M9 21l2-4M15 21l-2-4"/><circle cx="9" cy="14" r=".7"/><circle cx="15" cy="14" r=".7"/>',
+  government: '<path d="M3 21h18M5 21V10M9.5 21V10M14.5 21V10M19 21V10M2 10l10-6 10 6"/>', payment: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/>',
+  exam: '<path d="M2 9l10-5 10 5-10 5-10-5zM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5"/>', work: '<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/>',
+  personal: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>', other: '<path d="M3 12V4h8l10 10-8 8L3 12z"/><circle cx="8" cy="8" r="1"/>',
+  key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/>', edit: '<path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/>', alert: '<path d="M12 5v8M12 18h.01"/>',
 };
-export function Button({ variant = 'default', size = 'md', loading, icon, className = '', children, disabled, ...rest }: BtnProps) {
-  const cls = ['btn', variant !== 'default' && `btn-${variant}`, size !== 'md' && `btn-${size}`, icon && 'btn-icon', className].filter(Boolean).join(' ');
+export function Icon({ name, ...rest }: { name: string } & React.SVGProps<SVGSVGElement>) {
+  return <svg className="ico" viewBox="0 0 24 24" aria-hidden="true" dangerouslySetInnerHTML={{ __html: PATHS[name] ?? '' }} {...rest} />;
+}
+export const CategoryIcon = ({ c }: { c: Category }) => <Icon name={c === 'travel' ? 'train' : c} />;
+
+/* ---------- Logo ---------- */
+export const Logo = ({ size = 44 }: { size?: number }) => <img src="/icon.svg" alt="Relay" width={size} height={size} className="logo" />;
+
+/* ---------- Buttons ---------- */
+type BtnProps = ButtonHTMLAttributes<HTMLButtonElement> & { variant?: 'default' | 'primary' | 'go' | 'quiet'; small?: boolean; icon?: boolean; danger?: boolean };
+export function Button({ variant = 'default', small, icon, danger, className = '', ...rest }: BtnProps) {
+  const cls = ['btn', variant !== 'default' && `btn-${variant}`, small && 'btn-sm', icon && 'btn-icon', danger && 'btn-danger', className].filter(Boolean).join(' ');
+  return <button className={cls} {...rest} />;
+}
+
+/* ---------- Phase dot (click toggles done) ---------- */
+export function PhaseDot({ phase, missed, onClick, label }: { phase: Phase; missed?: boolean; onClick?: () => void; label: string }) {
   return (
-    <button className={cls} disabled={disabled || loading} aria-busy={loading || undefined} {...rest}>
-      {loading && <span className="spinner" aria-hidden />}
-      {children}
+    <button className="phase-btn" data-phase={missed ? 'missed' : phase} onClick={(e) => { e.stopPropagation(); onClick?.(); }} aria-label={label} title={label}>
+      {(phase === 'done' || phase === 'closed') && <Icon name="check" style={{ width: 18, height: 18, strokeWidth: 3 }} />}
+      {missed && <Icon name="alert" style={{ width: 20, height: 20, strokeWidth: 3 }} />}
     </button>
   );
 }
+export const phaseTitle = (p: Phase) => PHASE_LABEL[p];
 
-export const Spinner = () => <span className="spinner" role="status" aria-label="Loading" />;
-export const Kbd = ({ children }: { children: ReactNode }) => <kbd className="kbd">{children}</kbd>;
-
-export function EmptyState({ title, children, action }: { title: string; children?: ReactNode; action?: ReactNode }) {
-  return <div className="empty"><h3>{title}</h3>{children && <div>{children}</div>}{action}</div>;
-}
-
-/* ---------- Domain badges ---------- */
-const PRIO_COLOR: Record<Priority, string> = {
-  urgent: 'var(--color-priority-urgent)', high: 'var(--color-priority-high)',
-  medium: 'var(--color-priority-medium)', low: 'var(--color-priority-low)',
-};
-const PRIO_BARS: Record<Priority, number> = { urgent: 3, high: 3, medium: 2, low: 1 };
-export function PriorityIcon({ p, label }: { p: Priority; label?: boolean }) {
+/* ---------- Departure-board countdown ---------- */
+const pad = (n: number) => String(n).padStart(2, '0');
+export function FlipClock({ ms, size, showSeconds = true }: { ms: number; size?: 'big' | 'sm'; showSeconds?: boolean }) {
+  const p = parts(ms);
+  const units: [string, number][] = [];
+  if (p.d > 0) units.push(['days', p.d]);
+  units.push(['hours', p.h], ['min', p.m]);
+  if (showSeconds && p.d === 0) units.push(['sec', p.s]);
   return (
-    <span className="row" style={{ gap: 6 }} title={`Priority: ${p}`}>
-      {p === 'urgent'
-        ? <span className="type-icon" style={{ background: PRIO_COLOR.urgent, width: 14, height: 14 }} aria-hidden>!</span>
-        : <span className="prio" aria-hidden>{[1, 2, 3].map((i) => <i key={i} style={i <= PRIO_BARS[p] ? { background: PRIO_COLOR[p] } : undefined} />)}</span>}
-      {label ? <span style={{ textTransform: 'capitalize' }}>{p}</span> : <span className="sr-only">{p}</span>}
-    </span>
+    <div className={`flip ${size ?? ''} ${p.late ? 'is-late' : ''}`} role="timer" aria-label={`${p.late ? 'Late by' : 'Time left:'} ${p.d} days ${p.h} hours ${p.m} minutes`}>
+      {units.map(([label, v], i) => (
+        <div key={label} style={{ display: 'contents' }}>
+          {i > 0 && <span className="flip-sep" aria-hidden>:</span>}
+          <div className="flip-unit"><div className="flip-tile">{pad(v)}</div>{size !== 'sm' && <small>{label}</small>}</div>
+        </div>
+      ))}
+    </div>
   );
 }
 
-const TYPE_GLYPH: Record<TicketType, string> = { bug: 'B', story: 'S', task: 'T', epic: 'E', incident: 'I', request: 'R' };
-export function TypeIcon({ t, label }: { t: TicketType; label?: boolean }) {
-  return (
-    <span className="row" style={{ gap: 6 }} title={t}>
-      <span className="type-icon" style={{ background: `var(--color-type-${t})` }} aria-hidden>{TYPE_GLYPH[t]}</span>
-      {label ? <span style={{ textTransform: 'capitalize' }}>{t}</span> : <span className="sr-only">{t}</span>}
-    </span>
-  );
-}
-
-export const StatusDot = ({ cat }: { cat: Category }) => <span className="status-dot" data-cat={cat} aria-hidden />;
-export function StatusBadge({ name, cat }: { name: string; cat: Category }) {
-  return <span className="badge"><StatusDot cat={cat} />{name}</span>;
-}
-
-const AVATAR_HUES = ['#5b5bd6', '#e5484d', '#30a46c', '#f76b15', '#0090ff', '#8e4ec6', '#12a594', '#d6409f'];
-export function Avatar({ name, size }: { name: string | null | undefined; size?: 'lg' }) {
-  if (!name) return <span className={`avatar avatar-empty ${size ? 'avatar-' + size : ''}`} title="Unassigned">?</span>;
-  const hue = AVATAR_HUES[[...name].reduce((a, c) => a + c.charCodeAt(0), 0) % AVATAR_HUES.length];
-  const initials = name.split(/\s+/).map((s) => s[0]).slice(0, 2).join('').toUpperCase();
-  return <span className={`avatar ${size ? 'avatar-' + size : ''}`} style={{ background: hue }} title={name}>{initials}</span>;
-}
-
-/* ---------- Modal (focus trap + Escape) ---------- */
-export function Modal({ title, onClose, children, footer, className = '' }: { title?: string; onClose: () => void; children: ReactNode; footer?: ReactNode; className?: string }) {
+/* ---------- Modal ---------- */
+export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const prev = document.activeElement as HTMLElement | null;
@@ -83,46 +86,34 @@ export function Modal({ title, onClose, children, footer, className = '' }: { ti
   }, [onClose]);
   return (
     <>
-      <div className="overlay" onClick={onClose} />
-      <div className={`modal ${className}`} role="dialog" aria-modal="true" aria-label={title} ref={ref}>
-        {title && <div className="modal-header"><h2>{title}</h2><Button variant="ghost" icon onClick={onClose} aria-label="Close">✕</Button></div>}
+      <div className="scrim" onClick={onClose} />
+      <div className="modal" role="dialog" aria-modal="true" aria-label={title} ref={ref}>
+        <div className="row"><h2 className="grow" style={{ fontSize: '1.4rem' }}>{title}</h2><Button variant="quiet" icon small onClick={onClose} aria-label="Close"><Icon name="x" /></Button></div>
         {children}
-        {footer && <div className="modal-footer">{footer}</div>}
       </div>
     </>
   );
 }
 
 /* ---------- Toasts ---------- */
-type Toast = { id: number; kind: 'info' | 'error'; text: string };
-const ToastCtx = createContext<(text: string, kind?: Toast['kind']) => void>(() => {});
+type Toast = { id: number; kind: 'info' | 'error'; text: string; action?: { label: string; run: () => void } };
+const ToastCtx = createContext<(text: string, kind?: Toast['kind'], action?: Toast['action']) => void>(() => {});
 export const useToast = () => useContext(ToastCtx);
 export function ToastProvider({ children }: { children: ReactNode }) {
   const [toasts, setToasts] = useState<Toast[]>([]);
-  const push = useCallback((text: string, kind: Toast['kind'] = 'info') => {
+  const push = useCallback((text: string, kind: Toast['kind'] = 'info', action?: Toast['action']) => {
     const id = Date.now() + Math.random();
-    setToasts((t) => [...t.slice(-3), { id, kind, text }]);
-    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), 4000);
+    setToasts((t) => [...t.slice(-2), { id, kind, text, action }]);
+    setTimeout(() => setToasts((t) => t.filter((x) => x.id !== id)), action ? 6000 : 4000);
   }, []);
   return (
     <ToastCtx.Provider value={push}>
       {children}
       <div className="toasts" role="status" aria-live="polite">
-        {toasts.map((t) => <div key={t.id} className="toast" data-kind={t.kind}>{t.text}</div>)}
+        {toasts.map((t) => <div key={t.id} className="toast" data-kind={t.kind}><span>{t.text}</span>{t.action && <button onClick={t.action.run}>{t.action.label}</button>}</div>)}
       </div>
     </ToastCtx.Provider>
   );
-}
-
-/* ---------- Helpers ---------- */
-export function timeAgo(iso: string | null | undefined) {
-  if (!iso) return '';
-  const s = (Date.now() - new Date(iso).getTime()) / 1000;
-  const abs = Math.abs(s);
-  const f = (n: number, u: string) => `${Math.round(n)}${u}`;
-  const str = abs < 60 ? 'now' : abs < 3600 ? f(abs / 60, 'm') : abs < 86400 ? f(abs / 3600, 'h') : abs < 2592000 ? f(abs / 86400, 'd') : new Date(iso).toLocaleDateString();
-  if (str === 'now' || str.includes('/')) return str;
-  return s >= 0 ? `${str} ago` : `in ${str}`;
 }
 
 export function useClickOutside(ref: React.RefObject<HTMLElement | null>, onOut: () => void) {
@@ -132,3 +123,8 @@ export function useClickOutside(ref: React.RefObject<HTMLElement | null>, onOut:
     return () => document.removeEventListener('mousedown', h);
   }, [ref, onOut]);
 }
+export const useNow = (every = 1000) => {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => { const t = setInterval(() => setNow(Date.now()), every); return () => clearInterval(t); }, [every]);
+  return now;
+};
