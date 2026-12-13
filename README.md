@@ -45,4 +45,4 @@ apps/api   Fastify API, SQL migrations, tests
 apps/web   React app (design tokens → components → pages)
 deploy     Vercel build files     infra  nginx + Kubernetes     docs  design notes
 ```
-The earlier multi-tenant team version (projects, sprints, SLAs, automations) is kept under the git tag `team-edition`.
+The earlier multi-tenant team version (projects, sprints, SLAs, automations) is kept under the branch `team-edition`.
