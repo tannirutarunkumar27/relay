@@ -2,6 +2,16 @@
 
 A fast, keyboard-first ticketing & project-management platform: boards, backlogs & sprints, service-desk SLAs, a JQL-style query language (**RQL**), no-code automations, webhooks, realtime updates and dashboards — built to scale horizontally.
 
+## Live demo
+
+**https://relay-tickets.vercel.app** — log in with `demo@relay.dev` / `password123` (seeded demo workspace: boards, sprints, SLAs, automations, dashboards).
+
+How this demo is deployed (Vercel + Supabase Postgres, free tiers):
+- `deploy/` holds three small files. Vercel's build clones this repo, builds the SPA and bundles the API into a single serverless function (Build Output API), so no source upload or Git integration is needed.
+- The function migrates the database on boot and seeds the demo org (`SEED_DEMO=true`). Redis is disabled (`REDIS_URL=none`, in-memory fallback).
+- Serverless has no always-on worker: the outbox is drained right after each write (`waitUntil`), and the UI polls every ~20 s instead of using WebSockets.
+- It's a public demo with a known login and disposable data. For production use the Docker/Kubernetes setup below, which runs the real worker, Redis and WebSockets.
+
 **Stack:** React 19 + Vite · Fastify (Node 22, TypeScript) · PostgreSQL 16 · Redis 7 · Docker / Kubernetes.
 Design docs: [`docs/SYSTEM_DESIGN.md`](docs/SYSTEM_DESIGN.md) · [`docs/DESIGN_SYSTEM.md`](docs/DESIGN_SYSTEM.md) · [`docs/ANALYTICS.md`](docs/ANALYTICS.md)
 
