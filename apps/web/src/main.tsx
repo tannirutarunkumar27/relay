@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import './styles/tokens.css';
 import './styles/app.css';
+import { applyAppearance, loadAppearance } from './lib/theme';
 import { SessionProvider, useSession } from './store';
 import { ToastProvider } from './ui';
 import Login from './pages/Login';
@@ -12,7 +13,7 @@ import All from './pages/All';
 import Settings from './pages/Settings';
 import Admin from './pages/Admin';
 
-document.documentElement.dataset.theme = localStorage.getItem('relay.theme') ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light');
+applyAppearance(loadAppearance());
 if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 
 function Protected() {

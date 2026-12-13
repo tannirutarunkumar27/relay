@@ -1,11 +1,11 @@
 import { useMemo } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { CATEGORY_LABEL, type Ticket } from '../api';
-import { bucketFor, fmtDayTime, type Bucket } from '../lib/time';
+import { type Ticket } from '../api';
+import { bucketFor, fmtDayTime, humanDelta, type Bucket } from '../lib/time';
 import { enableNotifications, notifPermission } from '../lib/alerts';
-import { useSession, useTickets } from '../store';
-import { Button, CategoryIcon, FlipClock, Icon, useNow, useToast } from '../ui';
-import QuickAdd from './QuickAdd';
+import ThemeButton from '../ui/ThemeButton';
+import { useNewTicket, useSession, useTickets } from '../store';
+import { Button, CatChip, FlipClock, Icon, StatusChip, useNow, useToast } from '../ui';
 import { TicketRow } from './TicketRow';
 import { useState } from 'react';
 
@@ -19,35 +19,37 @@ function greeting(now: number, tz: string) {
   return h < 5 ? 'Still up' : h < 12 ? 'Good morning' : h < 17 ? 'Good afternoon' : h < 21 ? 'Good evening' : 'Good night';
 }
 
-/** The memorable object: the next deadline as a ticket stub with a live departure-board countdown. */
+/** The next deadline. Far away: "in 23h 55m" plus the exact date. In the last hour: the big departure-board countdown. */
 function NextUp({ t, tz }: { t: Ticket; tz: string }) {
   const now = useNow(1000);
   const { patch } = useTickets();
   const [, setParams] = useSearchParams();
   const due = new Date(t.due_at!).getTime();
-  const late = due < now;
+  const left = due - now;
+  const late = left < 0;
+  const urgent = !late && left <= 3600_000;
+  const open = () => setParams((p) => { p.set('ticket', t.id); return p; });
+  const active = t.phase === 'open' || t.phase === 'in_progress';
   return (
-    <section className={`nextup ${late ? 'is-late' : ''}`} aria-label="Next deadline">
-      <div className="nextup-main">
-        <div className="nextup-meta">
-          {late && <span className="chip late"><Icon name="alert" />Missed</span>}
-          <span className="chip"><CategoryIcon c={t.category} />{CATEGORY_LABEL[t.category]}</span>
-          <span>{t.key}</span>
-          {(t.priority === 'urgent' || t.priority === 'high') && <span className={`chip ${t.priority === 'urgent' ? 'late' : 'soon'}`}><Icon name="flag" />{t.priority === 'urgent' ? 'Urgent' : 'High priority'}</span>}
-        </div>
-        <h2>{t.title}</h2>
-        <div className="nextup-meta"><Icon name="clock" />{fmtDayTime(t.due_at!, tz)}
-          {t.checklist_total > 0 && <span className="chip"><Icon name="check" />{t.checklist_done} of {t.checklist_total} ready</span>}</div>
-        <div className="nextup-actions">
-          {t.phase === 'open' && <Button onClick={() => patch(t.id, { phase: 'in_progress' })}><Icon name="play" />Start</Button>}
-          <Button variant="go" onClick={() => patch(t.id, { phase: 'done' })}><Icon name="check" />Mark done</Button>
-          {t.link_url && <a className="btn" href={t.link_url} target="_blank" rel="noopener noreferrer"><Icon name="link" />Open link</a>}
-          <Button variant="quiet" onClick={() => setParams((p) => { p.set('ticket', t.id); return p; })}>Details</Button>
-        </div>
+    <section className={`nextup ${late ? 'is-late' : ''} ${urgent ? 'is-urgent' : ''}`} aria-label="Next deadline" onClick={open}>
+      <div className="nextup-top">
+        <CatChip name={t.category_name} color={t.category_color} emoji={t.category_emoji} />
+        {late ? <span className="chip late"><Icon name="alert" />Missed</span> : urgent && <span className="chip soon">Starting soon</span>}
+        <span className="grow" />
+        <div onClick={(e) => e.stopPropagation()}><StatusChip phase={t.phase} missed={late && active} label={t.key} onChange={(p) => patch(t.id, { phase: p })} /></div>
       </div>
-      <div className="nextup-stub">
-        <span className="stub-state">{late ? 'Late by' : 'Time left'}</span>
-        <FlipClock ms={due - now} size="big" />
+      <h2>{t.title}</h2>
+      {urgent ? (
+        <div className="nextup-clock"><FlipClock ms={left} size="big" /></div>
+      ) : (
+        <div className={`nextup-when ${late ? 'late' : ''}`}>{late ? humanDelta(left).replace(' late', ' ago') : humanDelta(left)}</div>
+      )}
+      <div className="nextup-date"><Icon name="clock" />{fmtDayTime(t.due_at!, tz)}
+        {t.checklist_total > 0 && <span className="chip"><Icon name="check" />{t.checklist_done}/{t.checklist_total}</span>}</div>
+      <div className="nextup-foot" onClick={(e) => e.stopPropagation()}>
+        {t.link_url && <a className="btn" href={t.link_url} target="_blank" rel="noopener noreferrer"><Icon name="link" />Open link</a>}
+        <span className="grow" />
+        {active && <button className="done-btn" onClick={() => patch(t.id, { phase: 'done' })} aria-label={`Mark ${t.key} done`}><Icon name="check" /></button>}
       </div>
     </section>
   );
@@ -60,6 +62,7 @@ export default function Focus() {
   const toast = useToast();
   const now = useNow(30_000);
   const [perm, setPerm] = useState(notifPermission());
+  const newTicket = useNewTicket();
 
   const { next, grouped, counts } = useMemo(() => {
     const active = tickets.filter((t) => t.phase === 'open' || t.phase === 'in_progress');
@@ -68,7 +71,7 @@ export default function Focus() {
     for (const t of dated) g[bucketFor(new Date(t.due_at!).getTime(), now, tz)].push(t);
     g.nodate = active.filter((t) => !t.due_at);
     g.done = tickets.filter((t) => t.phase === 'done');
-    return { next: dated[0], grouped: g, counts: { overdue: g.overdue.length, today: g.today.length } };
+    return { next: dated.find((t) => new Date(t.due_at!).getTime() >= now) ?? dated[0], grouped: g, counts: { overdue: g.overdue.length, today: g.today.length } };
   }, [tickets, now, tz]);
 
   const onPhase = (t: Ticket, phase: Ticket['phase']) => {
@@ -82,6 +85,8 @@ export default function Focus() {
     <>
       <header className="page-head">
         <div className="grow"><h1>{greeting(now, tz)}, {user!.name.split(' ')[0]}</h1><div className="sub">{sub}</div></div>
+        <ThemeButton />
+        <Button variant="primary" className="only-desktop-flex" onClick={newTicket}><Icon name="plus" />New ticket</Button>
       </header>
 
       {perm === 'default' && (
@@ -94,8 +99,6 @@ export default function Focus() {
       {counts.overdue > 0 && (
         <div className="missed-strip" role="status"><Icon name="alert" /><span className="grow"><b>{counts.overdue} missed deadline{counts.overdue === 1 ? '' : 's'}.</b> Mark {counts.overdue === 1 ? 'it' : 'them'} done, close {counts.overdue === 1 ? 'it' : 'them'}, or set a new time.</span></div>
       )}
-
-      <QuickAdd />
 
       {next ? <NextUp key={next.id} t={next} tz={tz} /> : (
         <div className="nextup-empty"><h2>{loading ? 'Loading…' : 'No deadlines ahead'}</h2><div className="muted">Add a ticket with a date and time and it shows up here with a live countdown.</div></div>

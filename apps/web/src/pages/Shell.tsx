@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useState } from 'react';
 import { NavLink, Outlet, useSearchParams } from 'react-router-dom';
 import { api } from '../api';
-import { useSession, useTheme, useTickets, TicketsProvider, useAlerts } from '../store';
-import { Button, FlipClock, Icon, Logo, Modal, useNow, useToast } from '../ui';
+import { useSession, useAppearance, useTickets, TicketsProvider, CategoriesProvider, NewTicketCtx, useAlerts } from '../store';
+import { Button, FlipClock, Icon, Logo, useNow, useToast } from '../ui';
 import { humanDelta } from '../lib/time';
-import QuickAdd from './QuickAdd';
+import NewTicket from './NewTicket';
 import TicketDrawer from './TicketDrawer';
 
 /** Alerts that need you now: sticks to the top until you act on them. */
@@ -29,12 +29,11 @@ function AlertsBar() {
             <div className="sub">{t.key} is due. {humanDelta(new Date(t.due_at!).getTime() - now)}</div>
           </div>
           <div className="actions">
-            {t.phase === 'open' && <Button small onClick={() => patch(t.id, { phase: 'in_progress' })}><Icon name="play" />Start</Button>}
             <Button small variant="go" onClick={() => patch(t.id, { phase: 'done' })}><Icon name="check" />Done</Button>
             <Button small onClick={() => patch(t.id, { phase: 'closed' })}>Close</Button>
             <Button small onClick={() => snooze(t.id, 10, t)}><Icon name="snooze" />Snooze 10 min</Button>
-            <Button small onClick={() => setParams((p) => { p.set('ticket', t.id); return p; })}>Details</Button>
-            <Button small variant="quiet" style={{ color: '#9FB0D6' }} onClick={() => dismiss(t)}>Dismiss</Button>
+            <Button small onClick={() => setParams((p) => { p.set('ticket', t.id); return p; })}>Open</Button>
+            <Button small variant="quiet" onClick={() => dismiss(t)}>Dismiss</Button>
           </div>
         </div>
       ))}
@@ -44,7 +43,7 @@ function AlertsBar() {
 
 function Frame() {
   const { user, logout } = useSession();
-  const [theme, toggleTheme] = useTheme();
+  const { resolved, toggle } = useAppearance();
   const [adding, setAdding] = useState(false);
   const [params, setParams] = useSearchParams();
   const ticketId = params.get('ticket');
@@ -61,6 +60,7 @@ function Frame() {
 
   const link = ({ isActive }: { isActive: boolean }) => `rail-link${isActive ? ' active' : ''}`;
   return (
+    <NewTicketCtx.Provider value={() => setAdding(true)}>
     <div className="app">
       <nav className="rail" aria-label="Main">
         <Logo />
@@ -69,7 +69,7 @@ function Frame() {
         {user!.role === 'admin' && <NavLink to="/admin" className={link}><Icon name="users" />Users</NavLink>}
         <div className="grow" />
         <button className="rail-link" onClick={() => setAdding(true)} aria-label="New ticket (n)"><Icon name="plus" />New</button>
-        <button className="rail-link" onClick={toggleTheme} aria-label="Toggle dark mode"><Icon name={theme === 'dark' ? 'sun' : 'moon'} />{theme === 'dark' ? 'Light' : 'Dark'}</button>
+        <button className="rail-link" onClick={toggle} aria-label={resolved === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}><Icon name={resolved === 'dark' ? 'sun' : 'moon'} />{resolved === 'dark' ? 'Light' : 'Dark'}</button>
         <NavLink to="/settings" className={link}><Icon name="gear" />Settings</NavLink>
         <button className="rail-link" onClick={logout} aria-label="Sign out"><Icon name="out" />Sign out</button>
       </nav>
@@ -79,20 +79,21 @@ function Frame() {
         <Outlet />
       </main>
 
-      <nav className="tabbar" aria-label="Main" style={{ gridTemplateColumns: `repeat(${user!.role === 'admin' ? 5 : 4}, 1fr)` }}>
-        <NavLink to="/" end className={link}><Icon name="focus" />Focus</NavLink>
-        <NavLink to="/all" className={link}><Icon name="list" />All</NavLink>
+      <nav className="tabbar" aria-label="Main">
+        <NavLink to="/" end className={link}><Icon name="focus" /><span>Focus</span></NavLink>
+        <NavLink to="/all" className={link}><Icon name="list" /><span>All</span></NavLink>
         <button className="add" onClick={() => setAdding(true)} aria-label="New ticket"><Icon name="plus" style={{ width: 26, height: 26 }} /></button>
-        {user!.role === 'admin' && <NavLink to="/admin" className={link}><Icon name="users" />Users</NavLink>}
-        <NavLink to="/settings" className={link}><Icon name="gear" />Me</NavLink>
+        {user!.role === 'admin' && <NavLink to="/admin" className={link}><Icon name="users" /><span>Users</span></NavLink>}
+        <NavLink to="/settings" className={link}><Icon name="gear" /><span>Me</span></NavLink>
       </nav>
 
-      {adding && <Modal title="New ticket" onClose={() => setAdding(false)}><QuickAdd autoFocus compact onCreated={() => setAdding(false)} /></Modal>}
+      {adding && <NewTicket onClose={() => setAdding(false)} />}
       {ticketId && <TicketDrawer key={ticketId} id={ticketId} onClose={closeTicket} />}
     </div>
+    </NewTicketCtx.Provider>
   );
 }
 
 export default function Shell() {
-  return <TicketsProvider><Frame /></TicketsProvider>;
+  return <CategoriesProvider><TicketsProvider><Frame /></TicketsProvider></CategoriesProvider>;
 }

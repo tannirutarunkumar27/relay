@@ -1,33 +1,48 @@
 import { Fragment, useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, ApiError, CATEGORIES, CATEGORY_LABEL, PHASES, PHASE_LABEL, type Category, type Phase, type Priority, type TicketDetail } from '../api';
-import { dayKey, fmtStamp, humanDelta, isoToLocal, localToIso, nextAt } from '../lib/time';
-import { useData, useSession, useTickets } from '../store';
+import { api, ApiError, PHASES, PHASE_LABEL, type Phase, type Priority, type TicketDetail } from '../api';
+import { dayKey, fmtShort, fmtStamp, humanDelta, isoToLocal, localToIso, nextAt, REMIND_LABEL } from '../lib/time';
+import { useCategories, useData, useSession, useTickets } from '../store';
 import { Button, Icon, useToast } from '../ui';
+import CategoryPicker from '../ui/CategoryPicker';
 
-const REMINDERS: [number, string][] = [[1440, '1 day before'], [180, '3 hours'], [60, '1 hour'], [10, '10 min'], [5, '5 min'], [0, 'At the time']];
+import { REMINDER_OPTIONS as REMINDERS } from './NewTicket';
+const LOW_SIGNAL = new Set(['remindBefore', 'linkUrl', 'description']);
 
 function linkify(text: string): ReactNode[] {
   return text.split(/(https?:\/\/[^\s]+)/g).map((part, i) =>
     /^https?:\/\//.test(part) ? <a key={i} href={part} target="_blank" rel="noopener noreferrer" onClick={(e) => e.stopPropagation()}>{part}</a> : <Fragment key={i}>{part}</Fragment>);
 }
 
-function describe(a: TicketDetail['activity'][number]): string {
-  const c = a.changes ?? {};
-  if (a.action === 'created') return 'Created the ticket';
-  if (a.action === 'commented') return 'Added a comment';
-  if (a.action === 'missed') return 'Deadline missed';
-  if (a.action === 'restored') return 'Restored after delete';
-  if (a.action === 'snoozed') return `Snoozed for ${c.minutes} minutes`;
-  if (a.action === 'phase') return `Moved to ${PHASE_LABEL[c.phase.to as Phase]}`;
-  const names: Record<string, string> = { title: 'title', description: 'description', priority: 'priority', category: 'category', dueAt: 'deadline', remindBefore: 'reminders', linkUrl: 'link' };
-  return `Changed ${Object.keys(c).map((k) => names[k] ?? k).join(', ')}`;
+const FIELD_NAME: Record<string, string> = { title: 'Title', description: 'Notes', priority: 'Priority', category: 'Category', dueAt: 'Deadline', remindBefore: 'Reminders', linkUrl: 'Link' };
+const cap = (v: unknown) => (typeof v === 'string' ? v[0].toUpperCase() + v.slice(1) : String(v));
+function showValue(key: string, v: unknown, tz: string): string {
+  if (v === null || v === undefined || v === '') return 'none';
+  if (key === 'dueAt') return fmtShort(String(v), tz);
+  if (key === 'remindBefore') return (v as number[]).length ? [...(v as number[])].sort((a, b) => b - a).map(REMIND_LABEL).join(', ') : 'none';
+  if (key === 'priority') return cap(v);
+  if (key === 'description') return v ? 'edited' : 'empty';
+  return String(v);
 }
+/** Plain-English history line(s) for one activity row. */
+function describe(a: TicketDetail['activity'][number], tz: string): string[] {
+  const c = a.changes ?? {};
+  if (a.action === 'created') return ['Created the ticket'];
+  if (a.action === 'commented') return ['Added a comment'];
+  if (a.action === 'missed') return ['Deadline missed'];
+  if (a.action === 'restored') return ['Restored after delete'];
+  if (a.action === 'snoozed') return [`Snoozed for ${c.minutes} minutes`];
+  if (a.action === 'phase') return [`Status: ${PHASE_LABEL[c.phase.from as Phase] ?? '…'} to ${PHASE_LABEL[c.phase.to as Phase]}`];
+  return Object.keys(c).filter((k) => k !== 'categoryId' && k !== 'version').map((k) =>
+    k === 'description' ? 'Notes edited' : `${FIELD_NAME[k] ?? k}: ${showValue(k, c[k].from, tz)} to ${showValue(k, c[k].to, tz)}`);
+}
+const isLowSignal = (a: TicketDetail['activity'][number]) => a.action === 'updated' && Object.keys(a.changes ?? {}).every((k) => LOW_SIGNAL.has(k));
 
 export default function TicketDrawer({ id, onClose }: { id: string; onClose: () => void }) {
   const { user } = useSession();
   const tz = user!.timezone;
   const toast = useToast();
-  const { reload: reloadList } = useTickets();
+  const { reload: reloadList, remove } = useTickets();
+  const { categories } = useCategories();
   const q = useData((signal) => api<TicketDetail>(`/tickets/${id}`, { signal }), [id], { every: 15_000 });
   const d = q.data;
   const [conflict, setConflict] = useState<Record<string, unknown> | null>(null);
@@ -38,6 +53,10 @@ export default function TicketDrawer({ id, onClose }: { id: string; onClose: () 
   const [comment, setComment] = useState('');
   const [newItem, setNewItem] = useState('');
   const [link, setLink] = useState('');
+  const [remindSet, setRemindSet] = useState<number[] | null>(null);
+  const [remindSaved, setRemindSaved] = useState(false);
+  const [showAll, setShowAll] = useState(() => localStorage.getItem('relay.showAllChanges') === '1');
+  const remindTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const bodyRef = useRef<HTMLDivElement>(null);
   const dueRef = useRef<HTMLInputElement>(null);
 
@@ -69,6 +88,21 @@ export default function TicketDrawer({ id, onClose }: { id: string; onClose: () 
   };
   const run = async (fn: () => Promise<unknown>) => { try { await fn(); refresh(); } catch (e) { toast((e as ApiError).message, 'error'); } };
 
+  /** Reminder chips edit a local set and save once, about a second after the last tap, so the history gets one entry. */
+  const toggleRemind = (m: number) => {
+    if (!d) return;
+    const cur = remindSet ?? d.remind_before;
+    const next = cur.includes(m) ? cur.filter((x) => x !== m) : [...cur, m];
+    setRemindSet(next); setRemindSaved(false);
+    clearTimeout(remindTimer.current);
+    remindTimer.current = setTimeout(async () => {
+      const same = [...next].sort().join() === [...d.remind_before].sort().join();
+      if (!same) { await save({ remindBefore: next }); setRemindSaved(true); setTimeout(() => setRemindSaved(false), 2000); }
+      setRemindSet(null);
+    }, 1000);
+  };
+  useEffect(() => () => clearTimeout(remindTimer.current), []);
+
   const setDuePreset = (iso: string | null) => { setDueLocal(iso ? isoToLocal(iso, tz) : ''); void save({ dueAt: iso }); };
   const tomorrowAt = (h: number) => localToIso(`${dayKey(Date.now() + 86400000, tz)}T${String(h).padStart(2, '0')}:00`, tz);
 
@@ -77,20 +111,23 @@ export default function TicketDrawer({ id, onClose }: { id: string; onClose: () 
 
   const active = d.phase === 'open' || d.phase === 'in_progress';
   const pct = d.checklist.length ? (100 * d.checklist.filter((c) => c.done).length) / d.checklist.length : 0;
+  const hiddenCount = d.activity.filter((a) => a.action !== 'commented' && isLowSignal(a)).length;
   const feed = [
-    ...d.comments.map((c) => ({ kind: 'c' as const, at: c.created_at, who: c.author_name ?? 'You', text: c.body, key: `c${c.id}` })),
-    ...d.activity.filter((a) => a.action !== 'commented').map((a) => ({ kind: 'e' as const, at: a.created_at, who: 'You', text: describe(a), key: `a${a.id}` })),
-  ].sort((a, b) => b.at.localeCompare(a.at));
+    ...d.comments.map((c) => ({ kind: 'c' as const, at: c.created_at, who: c.author_name ?? 'You', lines: [c.body], key: `c${c.id}` })),
+    ...d.activity.filter((a) => a.action !== 'commented' && (showAll || !isLowSignal(a))).map((a) => ({ kind: 'e' as const, at: a.created_at, who: 'You', lines: describe(a, tz), key: `a${a.id}` })),
+  ].filter((f) => f.lines.length).sort((a, b) => b.at.localeCompare(a.at));
+  const reminderValue = remindSet ?? d.remind_before;
 
   return (
     <>
       <div className="scrim" onClick={onClose} />
       <aside className="drawer" role="dialog" aria-label={`${d.key} ${d.title}`}>
         <div className="drawer-head">
+          <button className="icon-btn only-phone" onClick={onClose} aria-label="Back"><Icon name="back" /></button>
           <span className="chip">{d.key}</span><div className="grow" />
-          <Button variant="quiet" small onClick={() => { void navigator.clipboard?.writeText(`${location.origin}/?ticket=${d.id}`); toast('Link copied'); }}><Icon name="copy" />Copy link</Button>
-          <Button variant="quiet" small danger onClick={() => { if (confirm(`Delete ${d.key}? This can't be undone.`)) void run(async () => { await api(`/tickets/${id}`, { method: 'DELETE' }); toast(`Deleted ${d.key}`); onClose(); }); }} aria-label="Delete ticket"><Icon name="trash" /></Button>
-          <Button variant="quiet" icon small onClick={onClose} aria-label="Close"><Icon name="x" /></Button>
+          <Button variant="quiet" small className="hide-sm" onClick={() => { void navigator.clipboard?.writeText(`${location.origin}/?ticket=${d.id}`); toast('Link copied'); }}><Icon name="copy" />Copy link</Button>
+          <Button variant="quiet" small danger onClick={async () => { if (await remove(d)) onClose(); }} aria-label={`Delete ${d.key}`}><Icon name="trash" /><span className="hide-sm">Delete</span></Button>
+          <Button variant="quiet" icon small className="only-desktop-flex" onClick={onClose} aria-label="Close"><Icon name="x" /></Button>
         </div>
         <div className="drawer-body" ref={bodyRef}>
           {conflict && (
@@ -138,24 +175,22 @@ export default function TicketDrawer({ id, onClose }: { id: string; onClose: () 
 
           {d.due_at && active && (
             <section>
-              <div className="section-title"><Icon name="bell" />Remind me</div>
+              <div className="section-title"><Icon name="bell" />Remind me{remindSaved && <span className="saved-tick" role="status"><Icon name="check" style={{ width: 14, height: 14 }} />Saved</span>}</div>
               <div className="row wrap" style={{ gap: 8 }}>
                 {REMINDERS.map(([m, label]) => {
-                  const on = d.remind_before.includes(m);
-                  return <button key={m} className={`chip ${on ? 'on' : ''}`} aria-pressed={on}
-                    onClick={() => save({ remindBefore: on ? d.remind_before.filter((x) => x !== m) : [...d.remind_before, m] })}>{label}</button>;
+                  const on = reminderValue.includes(m);
+                  return <button key={m} className={`chip ${on ? 'on' : ''}`} aria-pressed={on} onClick={() => toggleRemind(m)}>{label}</button>;
                 })}
               </div>
               {!user!.reminder_email && <div className="subtle" style={{ fontSize: 13, marginTop: 8 }}>Add your email in Settings to also get these by email.</div>}
             </section>
           )}
 
-          <div className="grid-2">
-            <div className="field"><label htmlFor="cat">Category</label>
-              <select id="cat" className="select" value={d.category} onChange={(e) => save({ category: e.target.value as Category })}>{CATEGORIES.map((c) => <option key={c} value={c}>{CATEGORY_LABEL[c]}</option>)}</select></div>
-            <div className="field"><label htmlFor="pri">Priority</label>
-              <select id="pri" className="select" value={d.priority} onChange={(e) => save({ priority: e.target.value as Priority })}>{(['urgent', 'high', 'medium', 'low'] as const).map((p) => <option key={p} value={p}>{p[0].toUpperCase() + p.slice(1)}</option>)}</select></div>
-          </div>
+          <div className="field"><span className="label">Category</span><CategoryPicker value={d.category_id} onChange={(cid) => cid !== d.category_id && save({ categoryId: cid })} /></div>
+          <div className="field"><span className="label">Priority</span>
+            <div className="seg" role="radiogroup" aria-label="Priority">
+              {(['low', 'medium', 'high', 'urgent'] as Priority[]).map((p) => <button key={p} role="radio" aria-checked={d.priority === p} className={`seg-opt ${d.priority === p ? 'on' : ''}`} onClick={() => d.priority !== p && save({ priority: p })}>{p[0].toUpperCase() + p.slice(1)}</button>)}
+            </div></div>
 
           <div className="field"><label htmlFor="lnk">Link</label>
             <div className="row"><input id="lnk" className="input" placeholder="https://www.irctc.co.in" value={link} onChange={(e) => setLink(e.target.value)}
@@ -202,13 +237,16 @@ export default function TicketDrawer({ id, onClose }: { id: string; onClose: () 
                 onChange={(e) => setComment(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) (e.target as HTMLTextAreaElement).form?.requestSubmit(); }} aria-label="Update" />
               <div><Button type="submit" variant="primary" small disabled={!comment.trim()}>Post update</Button></div>
             </form>
+            {hiddenCount > 0 || showAll ? (
+              <label className="switch" style={{ marginTop: 14 }}><input type="checkbox" checked={showAll} onChange={(e) => { setShowAll(e.target.checked); localStorage.setItem('relay.showAllChanges', e.target.checked ? '1' : '0'); }} /><span className="track" aria-hidden /><span>Show all changes{!showAll && hiddenCount > 0 ? ` (${hiddenCount} hidden)` : ''}</span></label>
+            ) : null}
             <div className="timeline" style={{ marginTop: 16 }}>
               {feed.map((f) => (
                 <div className="tl" key={f.key}>
                   <div className="tl-dot" aria-hidden>{f.kind === 'c' ? <Icon name="comment" style={{ width: 14, height: 14 }} /> : <Icon name="clock" style={{ width: 14, height: 14 }} />}</div>
                   <div className="tl-body">
-                    {f.kind === 'c' ? <><span className="who">{f.who}</span><span className="when">{fmtStamp(f.at, tz)}</span><div className="tl-comment">{linkify(f.text)}</div></>
-                      : <div className="tl-event">{f.text}<span className="when" style={{ marginLeft: 6, color: 'var(--ink-3)' }}>{fmtStamp(f.at, tz)}</span></div>}
+                    {f.kind === 'c' ? <><span className="who">{f.who}</span><span className="when">{fmtStamp(f.at, tz)}</span><div className="tl-comment">{linkify(f.lines[0])}</div></>
+                      : <div className="tl-event">{f.lines.map((l, i) => <div key={i}>{l}</div>)}<span className="when">{fmtStamp(f.at, tz)}</span></div>}
                   </div>
                 </div>
               ))}

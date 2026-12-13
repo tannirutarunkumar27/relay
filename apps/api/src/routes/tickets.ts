@@ -5,7 +5,7 @@ import { many, one, pool, tx } from '../db.js';
 import { notFound } from '../errors.js';
 import { redis } from '../redis.js';
 import {
-  CATEGORIES, PHASES, createSchema, createTicket, listTickets, patchSchema, restoreTicket, snoozeTicket, summary, ticketDetail, updateTicket,
+  PHASES, createSchema, createTicket, listTickets, patchSchema, restoreTicket, snoozeTicket, summary, ticketDetail, updateTicket,
 } from '../tickets.js';
 import { parse } from '../validate.js';
 import { conflict } from '../errors.js';
@@ -41,7 +41,7 @@ export default async function ticketRoutes(app: FastifyInstance) {
 
   app.get('/tickets', async (req) => {
     const q = parse(z.object({
-      phase: z.enum([...PHASES, 'missed']).optional(), category: z.enum(CATEGORIES).optional(), q: z.string().trim().max(200).optional(),
+      phase: z.enum([...PHASES, 'missed']).optional(), categoryId: z.uuid().optional(), q: z.string().trim().max(200).optional(),
       due: z.enum(['missed', 'today', 'none']).optional(), includeClosed: z.stringbool().optional(),
     }), req.query);
     return { items: await listTickets(pool, req.user.id, await tzOf(req.user.id), q) };

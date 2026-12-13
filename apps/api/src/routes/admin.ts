@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { generatePassword, hashPassword, requireAdmin } from '../auth.js';
 import { many, one, pool } from '../db.js';
+import { seedCategories } from '../categories.js';
 import { HttpError, badRequest, conflict, notFound } from '../errors.js';
 import { parse } from '../validate.js';
 
@@ -21,6 +22,7 @@ export default async function adminRoutes(app: FastifyInstance) {
     const password = generatePassword();
     const u = await one(pool, `insert into users (username, name, role, password_hash) values ($1,$2,$3,$4) returning ${cols}`,
       [b.username, b.name, b.role, await hashPassword(password)]);
+    await seedCategories(pool, (u as { id: string }).id);
     reply.code(201);
     return { user: u, temporaryPassword: password }; // shown once
   });

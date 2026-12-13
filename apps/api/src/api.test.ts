@@ -8,6 +8,8 @@ import { config } from './config.js';
 import { hashPassword } from './auth.js';
 import { sendDueReminders } from './reminders.js';
 import { markMissed } from './tickets.js';
+import { seedCategories } from './categories.js';
+import { setPushTransport } from './push.js';
 
 let app: FastifyInstance;
 const run = Date.now().toString(36);
@@ -19,6 +21,7 @@ async function makeUser(name: string, role: 'admin' | 'user' = 'user') {
   const username = `${name}-${run}`;
   const { rows } = await pool.query(
     "insert into users (username, name, role, password_hash) values ($1,$2,$3,$4) returning id", [username, name, role, await hashPassword(PW)]);
+  await seedCategories(pool, rows[0].id);
   const r = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username, password: PW } });
   expect(r.statusCode).toBe(200);
   return { id: rows[0].id as string, username, token: r.json().token as string };
@@ -36,11 +39,13 @@ describe('Relay Personal API', () => {
   let bob: Awaited<ReturnType<typeof makeUser>>;
   let admin: Awaited<ReturnType<typeof makeUser>>;
   let ticket: any;
+  let travelId = '';
 
   it('logs in with username/password and rejects bad credentials', async () => {
     alice = await makeUser('alice');
     bob = await makeUser('bob');
     admin = await makeUser('boss', 'admin');
+    travelId = (await pool.query("select id from categories where user_id = $1 and slug = 'travel'", [alice.id])).rows[0].id;
     const bad = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: alice.username, password: 'nope-nope-nope' } });
     expect(bad.statusCode).toBe(401);
     const ghost = await app.inject({ method: 'POST', url: '/api/v1/auth/login', payload: { username: 'nobody-here', password: PW } });
@@ -51,7 +56,7 @@ describe('Relay Personal API', () => {
 
   it('creates tickets with per-user numbering, checklist and default reminders', async () => {
     const r = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: {
-      title: 'Book Tatkal AC ticket', category: 'travel', priority: 'urgent', dueAt: inHours(30),
+      title: 'Book Tatkal AC ticket', categoryId: travelId, priority: 'urgent', dueAt: inHours(30),
       description: 'Hyderabad → Delhi', checklist: ['IRCTC login ready', 'Passenger list saved'] } });
     expect(r.statusCode).toBe(201);
     ticket = r.json();
@@ -59,7 +64,9 @@ describe('Relay Personal API', () => {
     expect(ticket.phase).toBe('open');
     expect(ticket.checklist_total).toBe(2);
     expect(ticket.remind_before).toEqual([1440, 60, 10, 0]);
+    expect(ticket.category_name).toBe('Travel');
     const second = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Pay electricity bill' } });
+    expect(second.json().category_slug).toBe('other'); // no category given: the user's "Other"
     expect(second.json().key).toBe('TKT-2');
     const bobFirst = await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(bob.token), payload: { title: 'Bob private task' } });
     expect(bobFirst.json().key).toBe('TKT-1'); // numbering is per user
@@ -263,5 +270,89 @@ describe('Relay Personal API', () => {
     expect(back.json().title).toBe('Delete me');
     const rearmed = await pool.query('select count(*)::int as n from reminders where ticket_id = $1 and sent_at is null', [t.id]);
     expect(rearmed.rows[0].n).toBeGreaterThan(0);
+  });
+
+  it('keeps a ticket history readable: five reminder edits become one row', async () => {
+    const t = (await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'History demo', dueAt: inHours(30) } })).json();
+    let version = t.version;
+    for (const set of [[60, 10, 0], [60, 0], [60], [1440, 60], [180]]) {
+      const r = await app.inject({ method: 'PATCH', url: `/api/v1/tickets/${t.id}`, headers: auth(alice.token), payload: { remindBefore: set, version } });
+      version = r.json().version;
+    }
+    const d = (await app.inject({ url: `/api/v1/tickets/${t.id}`, headers: auth(alice.token) })).json();
+    const edits = d.activity.filter((a: any) => a.action === 'updated');
+    expect(edits).toHaveLength(1);
+    expect(edits[0].changes.remindBefore).toEqual({ from: [1440, 60, 10, 0], to: [180] });
+    const raw = await pool.query("select count(*)::int as n from ticket_activity where ticket_id = $1 and action = 'updated'", [t.id]);
+    expect(raw.rows[0].n).toBe(5); // nothing is lost in the database
+  });
+
+  it('manages user-defined categories', async () => {
+    const list = (await app.inject({ url: '/api/v1/categories', headers: auth(alice.token) })).json().items;
+    expect(list.map((c: any) => c.name)).toEqual(['Travel', 'Government', 'Payments', 'Exams', 'Work', 'Personal', 'Other']);
+    const made = await app.inject({ method: 'POST', url: '/api/v1/categories', headers: auth(alice.token), payload: { name: '  Visa   Appointments ', color: 'teal', emoji: '🛂' } });
+    expect(made.statusCode).toBe(201);
+    expect(made.json().name).toBe('Visa Appointments');
+    const dup = await app.inject({ method: 'POST', url: '/api/v1/categories', headers: auth(alice.token), payload: { name: 'visa appointments' } });
+    expect(dup.statusCode).toBe(409); // case-insensitive
+    const zw = await app.inject({ method: 'POST', url: '/api/v1/categories', headers: auth(alice.token), payload: { name: 'Visa\u200B Appointments' } });
+    expect(zw.statusCode).toBe(409); // invisible characters can't create look-alikes
+    expect((await app.inject({ method: 'POST', url: '/api/v1/categories', headers: auth(alice.token), payload: { name: 'x', color: 'neon' } })).statusCode).toBe(400);
+
+    const cat = made.json();
+    const t = (await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Visa slot', categoryId: cat.id } })).json();
+    expect(t.category_name).toBe('Visa Appointments');
+    // another user cannot use it, and an unknown id is rejected
+    expect((await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(bob.token), payload: { title: 'sneaky', categoryId: cat.id } })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/categories/${cat.id}`, headers: auth(bob.token), payload: { name: 'hijack' } })).statusCode).toBe(404);
+
+    // deleting a used category needs a destination
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/categories/${cat.id}`, headers: auth(alice.token) })).statusCode).toBe(400);
+    const moved = await app.inject({ method: 'DELETE', url: `/api/v1/categories/${cat.id}?moveTo=${travelId}`, headers: auth(alice.token) });
+    expect(moved.statusCode).toBe(204);
+    expect((await app.inject({ url: `/api/v1/tickets/${t.id}`, headers: auth(alice.token) })).json().category_name).toBe('Travel');
+
+    // archived categories can't be assigned; "Other" is protected
+    const arch = (await app.inject({ method: 'POST', url: '/api/v1/categories', headers: auth(alice.token), payload: { name: 'Old stuff' } })).json();
+    await app.inject({ method: 'PATCH', url: `/api/v1/categories/${arch.id}`, headers: auth(alice.token), payload: { archived: true } });
+    expect((await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'nope', categoryId: arch.id } })).statusCode).toBe(400);
+    const other = (await app.inject({ url: '/api/v1/categories', headers: auth(alice.token) })).json().items.find((c: any) => c.slug === 'other');
+    expect((await app.inject({ method: 'DELETE', url: `/api/v1/categories/${other.id}`, headers: auth(alice.token) })).statusCode).toBe(400);
+    expect((await app.inject({ method: 'PATCH', url: `/api/v1/categories/${other.id}`, headers: auth(alice.token), payload: { archived: true } })).statusCode).toBe(400);
+  });
+
+  it('sends phone push notifications to the owner, prunes dead devices, and stays private', async () => {
+    const sub = (n: string) => ({ endpoint: `https://push.example.test/${run}/${n}`, keys: { p256dh: 'p256dh-key-for-tests-' + n, auth: 'auth-secret-' + n } });
+    // push is off until the server has VAPID keys
+    expect((await app.inject({ method: 'POST', url: '/api/v1/push/subscribe', headers: auth(alice.token), payload: sub('a') })).statusCode).toBe(503);
+    config.VAPID_PUBLIC_KEY = 'pub'; config.VAPID_PRIVATE_KEY = 'priv';
+    const calls: any[] = [];
+    setPushTransport(async (s, payload, opts) => { calls.push({ s, payload, opts }); if (s.endpoint.endsWith('/dead')) throw Object.assign(new Error('gone'), { statusCode: 410 }); });
+    try {
+      expect((await app.inject({ method: 'POST', url: '/api/v1/push/subscribe', headers: auth(alice.token), payload: sub('a') })).statusCode).toBe(201);
+      expect((await app.inject({ method: 'POST', url: '/api/v1/push/subscribe', headers: auth(alice.token), payload: { ...sub('x'), endpoint: 'http://insecure.test/x' } })).statusCode).toBe(400);
+      await app.inject({ method: 'POST', url: '/api/v1/push/subscribe', headers: auth(alice.token), payload: sub('dead') });
+      expect((await app.inject({ url: '/api/v1/push/status', headers: auth(alice.token) })).json().subscriptions).toBe(2);
+      expect((await app.inject({ url: '/api/v1/push/status', headers: auth(bob.token) })).json().subscriptions).toBe(0);
+
+      // a due reminder reaches only Alice's devices, with high urgency and a short TTL for the final minutes
+      const t = (await app.inject({ method: 'POST', url: '/api/v1/tickets', headers: auth(alice.token), payload: { title: 'Tatkal now', dueAt: inHours(0.1), remindBefore: [5] } })).json();
+      await pool.query("update reminders set fire_at = now() - interval '1 minute' where ticket_id = $1", [t.id]);
+      const r = await sendDueReminders();
+      expect(r.sent).toBeGreaterThanOrEqual(1);
+      const mine = calls.filter((c) => c.payload.title.includes('Tatkal now'));
+      expect(mine).toHaveLength(2); // two devices tried
+      expect(mine[0].opts).toEqual({ urgency: 'high', ttl: 300 });
+      expect(mine[0].payload.url).toBe(`/?ticket=${t.id}`);
+      expect((await app.inject({ url: '/api/v1/push/status', headers: auth(alice.token) })).json().subscriptions).toBe(1); // the 410 device was pruned
+      expect((await sendDueReminders()).sent).toBe(0); // idempotent
+
+      const test = await app.inject({ method: 'POST', url: '/api/v1/push/test', headers: auth(alice.token) });
+      expect(test.json().sent).toBe(1);
+      expect((await app.inject({ method: 'DELETE', url: '/api/v1/push/subscribe', headers: auth(bob.token), payload: { endpoint: sub('a').endpoint } })).statusCode).toBe(204);
+      expect((await app.inject({ url: '/api/v1/push/status', headers: auth(alice.token) })).json().subscriptions).toBe(1); // Bob can't remove Alice's device
+    } finally {
+      setPushTransport(null); config.VAPID_PUBLIC_KEY = ''; config.VAPID_PRIVATE_KEY = '';
+    }
   });
 });

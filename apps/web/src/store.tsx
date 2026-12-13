@@ -1,5 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
-import { api, ApiError, getToken, setToken, type Ticket, type User } from './api';
+import { api, ApiError, getToken, setToken, type Category, type Ticket, type User } from './api';
+import { applyAppearance, loadAppearance, resolveTheme, saveAppearance } from './lib/theme';
+import type { Appearance } from './lib/themes';
 import { beep, notify } from './lib/alerts';
 import { useToast } from './ui';
 
@@ -72,11 +74,35 @@ export function useData<T>(fetcher: (signal: AbortSignal) => Promise<T>, deps: u
   return { data, setData, error, loading, reload };
 }
 
-/* ---------- Theme ---------- */
-export function useTheme() {
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => (localStorage.getItem('relay.theme') as 'light' | 'dark') ?? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'));
-  useEffect(() => { document.documentElement.dataset.theme = theme; localStorage.setItem('relay.theme', theme); }, [theme]);
-  return [theme, () => setTheme((t) => (t === 'dark' ? 'light' : 'dark'))] as const;
+/* ---------- Appearance (theme, background, accent) ---------- */
+export function useAppearance() {
+  const [a, setA] = useState<Appearance>(loadAppearance);
+  const set = useCallback((patch: Partial<Appearance>) => setA((cur) => { const next = { ...cur, ...patch }; saveAppearance(next); return next; }), []);
+  useEffect(() => { // follow the phone's setting live while mode is "system"
+    if (a.mode !== 'system') return;
+    const mq = matchMedia('(prefers-color-scheme: dark)');
+    const on = () => applyAppearance(a);
+    mq.addEventListener('change', on);
+    return () => mq.removeEventListener('change', on);
+  }, [a]);
+  const resolved = resolveTheme(a);
+  /** Sun/moon button: flips between light and dark, keeping the chosen backgrounds. */
+  const toggle = useCallback(() => set({ mode: resolveTheme(a) === 'dark' ? 'light' : 'dark' }), [a, set]);
+  return { a, set, resolved, toggle };
+}
+
+/* ---------- Categories (user-defined) ---------- */
+interface CatCtx { categories: Category[]; reload: () => Promise<void>; create: (name: string, color?: string, emoji?: string) => Promise<Category> }
+const CatCtx = createContext<CatCtx>(null!);
+export const useCategories = () => useContext(CatCtx);
+export function CategoriesProvider({ children }: { children: ReactNode }) {
+  const q = useData((signal) => api<{ items: Category[] }>('/categories', { signal }), []);
+  const create: CatCtx['create'] = async (name, color, emoji) => {
+    const c = await api<Category>('/categories', { method: 'POST', body: { name, ...(color ? { color } : {}), ...(emoji ? { emoji } : {}) } });
+    await q.reload(true);
+    return c;
+  };
+  return <CatCtx.Provider value={{ categories: q.data?.items ?? [], reload: async () => q.reload(true), create }}>{children}</CatCtx.Provider>;
 }
 
 /* ---------- Tickets (everything not closed): shared by Focus, Board and the alert engine ---------- */
@@ -177,3 +203,7 @@ export function useAlerts(tickets: Ticket[], now: number) {
     snoozeLocal: (t: Ticket, minutes: number) => { const next = { ...snoozed, [t.id]: Date.now() + minutes * 60_000 }; setSnoozed(next); localStorage.setItem('relay.snooze', JSON.stringify(next)); },
   };
 }
+
+/* ---------- "New ticket" opener, so any page can start the form ---------- */
+export const NewTicketCtx = createContext<() => void>(() => {});
+export const useNewTicket = () => useContext(NewTicketCtx);

@@ -14,6 +14,9 @@ const schema = z.object({
   RATE_LIMIT_PER_MIN: z.coerce.number().default(600),
   RESEND_API_KEY: z.string().default(''),          // email reminders (Resend); empty = email disabled
   REMINDER_FROM: z.string().default('Relay <onboarding@resend.dev>'),
+  VAPID_PUBLIC_KEY: z.string().default(''),        // Web Push (phone notifications); empty = push disabled
+  VAPID_PRIVATE_KEY: z.string().default(''),
+  VAPID_SUBJECT: z.string().default(''),           // defaults to APP_URL (never a personal email)
   APP_URL: z.string().default('https://relay-tickets.vercel.app'),
 });
 

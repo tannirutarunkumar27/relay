@@ -12,6 +12,8 @@ import authRoutes from './routes/auth.js';
 import adminRoutes from './routes/admin.js';
 import ticketRoutes from './routes/tickets.js';
 import internalRoutes from './routes/internal.js';
+import categoryRoutes from './routes/categories.js';
+import pushRoutes from './routes/push.js';
 
 declare module 'fastify' { interface FastifyInstance { db: typeof pool } }
 
@@ -72,6 +74,8 @@ export async function buildServer() {
   await app.register(async (api) => {
     await api.register(authRoutes);
     await api.register(adminRoutes);
+    await api.register(categoryRoutes);
+    await api.register(pushRoutes);
     await api.register(ticketRoutes);
     await api.register(internalRoutes);
   }, { prefix: '/api/v1' });

@@ -40,9 +40,10 @@ export async function api<T = any>(path: string, opts: Opts = {}): Promise<T> {
 
 export type Phase = 'open' | 'in_progress' | 'done' | 'closed';
 export type Priority = 'urgent' | 'high' | 'medium' | 'low';
-export type Category = 'travel' | 'government' | 'payment' | 'exam' | 'work' | 'personal' | 'other';
+export const CATEGORY_COLORS = ['indigo', 'blue', 'teal', 'green', 'amber', 'orange', 'red', 'pink', 'violet', 'slate'] as const;
+export interface Category { id: string; name: string; color: string; emoji: string | null; slug: string | null; position: number; is_protected: boolean; archived_at: string | null; ticket_count?: number }
 export interface Ticket {
-  id: string; number: number; key: string; title: string; description: string; phase: Phase; priority: Priority; category: Category;
+  id: string; number: number; key: string; title: string; description: string; phase: Phase; priority: Priority; category_id: string; category_name: string; category_color: string; category_emoji: string | null; category_slug: string | null;
   due_at: string | null; remind_before: number[]; link_url: string | null; done_at: string | null; closed_at: string | null; missed_at: string | null; is_missed: boolean; late_minutes: number | null;
   version: number; created_at: string; updated_at: string; checklist_total: number; checklist_done: number; comment_count: number;
 }
@@ -50,12 +51,10 @@ export interface CheckItem { id: string; text: string; done: boolean; position: 
 export interface TicketDetail extends Ticket {
   checklist: CheckItem[];
   comments: { id: string; body: string; created_at: string; author_name: string | null }[];
-  activity: { id: number; action: string; changes: any; created_at: string }[];
+  activity: { id: number; action: string; changes: any; created_at: string; merged?: number }[];
 }
-export interface User { id: string; username: string; name: string; role: 'admin' | 'user'; reminder_email: string | null; email_reminders: boolean; email_available: boolean; timezone: string }
+export interface User { id: string; username: string; name: string; role: 'admin' | 'user'; reminder_email: string | null; email_reminders: boolean; email_available: boolean; push_available?: boolean; timezone: string }
 export interface AdminUser { id: string; username: string; name: string; role: 'admin' | 'user'; is_active: boolean; reminder_email: string | null; ticket_count: number; created_at: string }
 
 export const PHASE_LABEL: Record<Phase, string> = { open: 'Open', in_progress: 'In progress', done: 'Done', closed: 'Closed' };
 export const PHASES: Phase[] = ['open', 'in_progress', 'done', 'closed'];
-export const CATEGORY_LABEL: Record<Category, string> = { travel: 'Travel', government: 'Government', payment: 'Payment', exam: 'Exam', work: 'Work', personal: 'Personal', other: 'Other' };
-export const CATEGORIES = Object.keys(CATEGORY_LABEL) as Category[];

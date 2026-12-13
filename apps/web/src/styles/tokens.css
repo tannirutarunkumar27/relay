@@ -1,3 +1,4 @@
+@import './themes.generated.css';
 /* Relay design tokens. Components use only the semantic names below (--bg, --ink, --brand, --late …). */
 :root {
   --font-display: 'Bricolage Grotesque', 'Noto Sans Telugu', 'Nirmala UI', system-ui, sans-serif;
@@ -10,41 +11,6 @@
   --ease: cubic-bezier(0.2, 0, 0, 1);
   --rail-w: 76px; --tabbar-h: 64px;
 
-  /* light */
-  --bg: #F4F6FA;          /* mist */
-  --surface: #FFFFFF;
-  --surface-2: #ECEFF6;
-  --line: #E0E5EF;
-  --line-strong: #C6CEDE;
-  --ink: #0F1B33;         /* navy ink */
-  --ink-2: #435069;
-  --ink-3: #6E7A93;
-  --brand: #3D4CF5;       /* ultramarine */
-  --brand-strong: #2D3BD6;
-  --brand-soft: #E6E9FF;
-  --on-brand: #FFFFFF;
-  --late: #E23B22;        /* vermilion: only for lateness */
-  --late-soft: #FDE8E4;
-  --soon: #A85F00;        /* amber text */
-  --soon-soft: #FFF1D1;
-  --go: #0B8A5F;
-  --go-soft: #DCF4EA;
-  --board: #101B33;       /* departure-board tiles */
-  --board-ink: #F4F6FA;
-  --shadow: 0 1px 2px rgb(15 27 51 / 0.06), 0 8px 24px rgb(15 27 51 / 0.07);
-  --shadow-lg: 0 24px 64px rgb(15 27 51 / 0.22);
-  --scrim: rgb(15 27 51 / 0.4);
-  color-scheme: light;
-}
-[data-theme='dark'] {
-  --bg: #0B1222; --surface: #121B30; --surface-2: #1A2540; --line: #25314D; --line-strong: #364466;
-  --ink: #E8ECF6; --ink-2: #A3AECA; --ink-3: #7B88A8;
-  --brand: #8089FF; --brand-strong: #99A1FF; --brand-soft: #1F2757; --on-brand: #0B1222;
-  --late: #FF7B64; --late-soft: #3A1B1B; --soon: #F5B83D; --soon-soft: #38290C; --go: #3DD6A0; --go-soft: #0E3328;
-  --board: #070C18; --board-ink: #E8ECF6;
-  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px rgb(0 0 0 / 0.35);
-  --shadow-lg: 0 24px 64px rgb(0 0 0 / 0.6);
-  --scrim: rgb(0 0 0 / 0.6);
-  color-scheme: dark;
+  /* colours live in themes.generated.css (built from src/lib/themes.ts) */
 }
 @media (prefers-reduced-motion: reduce) { * { animation-duration: 0.001ms !important; transition-duration: 0.001ms !important; } }

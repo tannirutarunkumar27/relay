@@ -93,3 +93,12 @@ export function nextAt(hh: number, mm: number, nowTs: number, tz: string): strin
   }
   return iso;
 }
+
+/** Short relative text for lists: "in 3h 20m", "Missed 2h ago". */
+export function relText(dueMs: number, now: number, missed: boolean) {
+  const d = humanDelta(dueMs - now);
+  return missed ? `Missed ${d.replace(' late', '')} ago` : d;
+}
+/** "Sat 6:00 PM" style with the weekday, for the history wording. */
+export const fmtShort = (iso: string, tz: string) => `${fmtDay(iso, tz)}, ${fmtTime(iso, tz)}`;
+export const REMIND_LABEL = (m: number) => m === 0 ? 'at the time' : m % 1440 === 0 ? `${m / 1440} day${m === 1440 ? '' : 's'}` : m % 60 === 0 ? `${m / 60} hour${m === 60 ? '' : 's'}` : `${m} min`;

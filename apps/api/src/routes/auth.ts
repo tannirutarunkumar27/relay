@@ -2,13 +2,15 @@ import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { hashPassword, requireAuth, signToken, verifyPassword } from '../auth.js';
 import { emailEnabled } from '../mailer.js';
+import { pushEnabled } from '../push.js';
+import { seedCategories } from '../categories.js';
 import { one, pool } from '../db.js';
 import { HttpError } from '../errors.js';
 import { parse } from '../validate.js';
 
 const tzSchema = z.string().refine((tz) => { try { new Intl.DateTimeFormat('en', { timeZone: tz }); return true; } catch { return false; } }, 'Unknown time zone');
 const publicUser = `id, username::text as username, name, role, reminder_email::text as reminder_email, email_reminders, timezone`;
-const withServer = <T extends object>(u: T) => ({ ...u, email_available: emailEnabled() });
+const withServer = <T extends object>(u: T) => ({ ...u, email_available: emailEnabled(), push_available: pushEnabled() });
 // Valid hash used to equalize timing when the username doesn't exist (prevents user enumeration).
 const DUMMY_HASH = '$2b$11$xAQXBsCej9lx9h6..Gp7QuJqWriM2L9IvS7yreelmXeTbRr3PA0im';
 
@@ -34,6 +36,7 @@ export default async function authRoutes(app: FastifyInstance) {
     if (await one(pool, 'select 1 from users where username = $1', [b.username])) throw new HttpError(409, 'conflict', 'That username is taken');
     const user = (await one(pool, `insert into users (username, name, role, password_hash) values ($1,$2,'user',$3) returning ${publicUser}`,
       [b.username, b.name, await hashPassword(b.password)]))!;
+    await seedCategories(pool, user.id);
     reply.code(201);
     return { token: signToken(user), user: withServer(user) };
   });

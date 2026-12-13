@@ -1,5 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState, type ButtonHTMLAttributes, type ReactNode } from 'react';
-import { PHASE_LABEL, type Category, type Phase } from '../api';
+import { PHASES, PHASE_LABEL, type Phase } from '../api';
 import { parts } from '../lib/time';
 
 /* ---------- Icons ---------- */
@@ -17,12 +17,17 @@ const PATHS: Record<string, string> = {
   government: '<path d="M3 21h18M5 21V10M9.5 21V10M14.5 21V10M19 21V10M2 10l10-6 10 6"/>', payment: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M3 10h18M7 15h4"/>',
   exam: '<path d="M2 9l10-5 10 5-10 5-10-5zM6 11v5c0 1.5 3 3 6 3s6-1.5 6-3v-5"/>', work: '<rect x="3" y="7" width="18" height="13" rx="2"/><path d="M9 7V5a2 2 0 0 1 2-2h2a2 2 0 0 1 2 2v2M3 13h18"/>',
   personal: '<circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 4-6 8-6s8 2 8 6"/>', other: '<path d="M3 12V4h8l10 10-8 8L3 12z"/><circle cx="8" cy="8" r="1"/>',
+  more: '<path d="M12 5h.01M12 12h.01M12 19h.01" stroke-width="3"/>', back: '<path d="M15 5l-7 7 7 7"/>', down: '<path d="M6 9l6 6 6-6"/>', pin: '<path d="M12 21s-7-6.2-7-11a7 7 0 0 1 14 0c0 4.8-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/>', palette: '<path d="M12 3a9 9 0 1 0 0 18c1.5 0 2-1 1.4-2-.7-1.2 0-2.5 1.4-2.5H17a4 4 0 0 0 4-4c0-5-4-9.5-9-9.5z"/><path d="M7.5 11h.01M10 7.5h.01M14.5 7.5h.01"/>', tag: '<path d="M3 12V4h8l10 10-8 8L3 12z"/><circle cx="8" cy="8" r="1"/>', up: '<path d="M6 15l6-6 6 6"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="M11 12l9-9M16 7l3 3"/>', edit: '<path d="M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4"/>', alert: '<path d="M12 5v8M12 18h.01"/>',
 };
 export function Icon({ name, ...rest }: { name: string } & React.SVGProps<SVGSVGElement>) {
   return <svg className="ico" viewBox="0 0 24 24" aria-hidden="true" dangerouslySetInnerHTML={{ __html: PATHS[name] ?? '' }} {...rest} />;
 }
-export const CategoryIcon = ({ c }: { c: Category }) => <Icon name={c === 'travel' ? 'train' : c} />;
+
+/* ---------- Category chip: always name + colour, never colour alone ---------- */
+export function CatChip({ name, color, emoji, small }: { name: string; color: string; emoji?: string | null; small?: boolean }) {
+  return <span className={`chip cat-chip ${small ? 'chip-sm' : ''}`} data-cat={color}>{emoji && <span aria-hidden>{emoji}</span>}<span className="truncate">{name}</span></span>;
+}
 
 /* ---------- Logo ---------- */
 export const Logo = ({ size = 44 }: { size?: number }) => <img src="/icon.svg" alt="Relay" width={size} height={size} className="logo" />;
@@ -91,6 +96,74 @@ export function Modal({ title, onClose, children }: { title: string; onClose: ()
         <div className="row"><h2 className="grow" style={{ fontSize: '1.4rem' }}>{title}</h2><Button variant="quiet" icon small onClick={onClose} aria-label="Close"><Icon name="x" /></Button></div>
         {children}
       </div>
+    </>
+  );
+}
+
+/* ---------- Bottom sheet (phone) / centred dialog (desktop) ---------- */
+export function Sheet({ title, onClose, children, footer, full }: { title: string; onClose: () => void; children: ReactNode; footer?: ReactNode; full?: boolean }) {
+  const ref = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
+    document.addEventListener('keydown', onKey, true);
+    document.body.classList.add('no-scroll');
+    ref.current?.focus();
+    return () => { document.removeEventListener('keydown', onKey, true); document.body.classList.remove('no-scroll'); prev?.focus(); };
+  }, [onClose]);
+  return (
+    <>
+      <div className="scrim" onClick={onClose} />
+      <div className={`sheet ${full ? 'sheet-full' : ''}`} role="dialog" aria-modal="true" aria-label={title} ref={ref} tabIndex={-1}>
+        <div className="sheet-head">
+          <h2 className="grow">{title}</h2>
+          <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" /></button>
+        </div>
+        <div className="sheet-body">{children}</div>
+        {footer && <div className="sheet-foot">{footer}</div>}
+      </div>
+    </>
+  );
+}
+
+/* ---------- Status chip: shows the phase, opens a sheet to change it (replaces Start / Mark done buttons) ---------- */
+export function StatusChip({ phase, missed, onChange, label }: { phase: Phase; missed?: boolean; onChange: (p: Phase) => void; label: string }) {
+  const [open, setOpen] = useState(false);
+  const cls = missed ? 'late' : phase === 'done' || phase === 'closed' ? 'go' : phase === 'in_progress' ? 'on' : '';
+  return (
+    <>
+      <button className={`chip status-chip ${cls}`} onClick={(e) => { e.stopPropagation(); setOpen(true); }} aria-label={`${label}: ${missed ? 'Missed' : PHASE_LABEL[phase]}. Change`} aria-haspopup="dialog">
+        {missed ? 'Missed' : PHASE_LABEL[phase]}<Icon name="down" style={{ width: 14, height: 14 }} />
+      </button>
+      {open && (
+        <Sheet title="Set status" onClose={() => setOpen(false)}>
+          <div className="choice-list" role="radiogroup" aria-label="Status">
+            {PHASES.map((p) => (
+              <button key={p} role="radio" aria-checked={phase === p} className={`choice ${phase === p ? 'on' : ''}`} onClick={() => { setOpen(false); if (p !== phase) onChange(p); }}>
+                <span className="grow">{PHASE_LABEL[p]}</span>{phase === p && <Icon name="check" />}
+              </button>
+            ))}
+          </div>
+        </Sheet>
+      )}
+    </>
+  );
+}
+
+/* ---------- Row menu (three dots): Edit / Delete ---------- */
+export function RowMenu({ label, onEdit, onDelete }: { label: string; onEdit: () => void; onDelete: () => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button className="icon-btn" aria-label={`More actions for ${label}`} aria-haspopup="dialog" onClick={(e) => { e.stopPropagation(); setOpen(true); }}><Icon name="more" /></button>
+      {open && (
+        <Sheet title={label} onClose={() => setOpen(false)}>
+          <div className="choice-list">
+            <button className="choice" onClick={() => { setOpen(false); onEdit(); }}><Icon name="edit" /><span className="grow">Edit</span></button>
+            <button className="choice danger" onClick={() => { setOpen(false); onDelete(); }}><Icon name="trash" /><span className="grow">Delete</span></button>
+          </div>
+        </Sheet>
+      )}
     </>
   );
 }

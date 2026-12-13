@@ -32,6 +32,12 @@ Or `docker compose up --build` and open http://localhost:8080.
 ### Email reminders (optional)
 Off by default and never required. To turn them on: set `RESEND_API_KEY` on the server, call `GET /api/v1/internal/remind` every minute with `Authorization: Bearer $CRON_SECRET` (compose and Kubernetes do this for you; on Supabase use `pg_cron` + `pg_net`), then each person switches "Email reminders" on in Settings and adds an address. With a free Resend account and no verified domain, mail can only go to the Resend account owner's address.
 
+### Phone notifications (optional)
+Web push, best-effort. Generate keys once with `npx web-push generate-vapid-keys`, then set `VAPID_PUBLIC_KEY`, `VAPID_PRIVATE_KEY` (secret) and `VAPID_SUBJECT` (your app URL) on the server. Each person turns it on in Settings, then Alerts. On iPhone the app must first be added to the Home Screen. Battery savers can delay pushes, so for something like Tatkal also set a phone alarm. The same every-minute reminder job sends them.
+
+### Appearance and categories
+Settings has Light / Dark / Match phone, 4 light and 3 dark backgrounds (Paper, Mist, Sand, Mint, Slate, Midnight, Black), 6 accents and a high-contrast switch. New devices start in Light. Colours live in `apps/web/src/lib/themes.ts`; `npm run themes` (part of the web build) regenerates the CSS and fails if any pair misses WCAG AA contrast. Categories are per user (create inline while adding a ticket, or manage them in Settings).
+
 ## How the demo is deployed
 `deploy/` holds three small files. Vercel's build clones this repo, builds the web app and bundles the API into one serverless function (Build Output API). The function migrates the database on start. The database is Supabase Postgres; Redis is disabled (`REDIS_URL=none`, in-memory fallback).
 
