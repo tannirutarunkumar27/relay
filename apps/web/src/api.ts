@@ -29,6 +29,9 @@ export async function api<T = any>(path: string, opts: Opts = {}): Promise<T> {
     if ((res.status >= 502 || res.status === 429) && canRetry && attempt < 2) { await sleep(400 * 2 ** attempt); continue; }
     if (res.status === 204) return undefined as T;
     const data = await res.json().catch(() => ({}));
+    if (!res.ok && res.status >= 500 && !data.message) {
+      throw new ApiError(res.status, 'unavailable', 'The service is temporarily unavailable. Please try again in a moment.');
+    }
     if (!res.ok) {
       if (res.status === 401 && path !== '/auth/login') { setToken(null); window.dispatchEvent(new Event('relay:logout')); }
       throw new ApiError(res.status, data.error ?? 'error', data.message ?? res.statusText, data.details);

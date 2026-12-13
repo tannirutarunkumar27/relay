@@ -16,6 +16,17 @@ async function init() {
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   ready ??= init().catch((e) => { ready = undefined; throw e; }); // retry after a failed boot
-  const app = await ready;
+  let app: FastifyInstance;
+  try {
+    app = await ready;
+  } catch (e) {
+    // Boot failed (typically the database is unreachable or rejected the credentials): answer with JSON, not a bare platform 500.
+    console.error('boot failed:', e);
+    res.statusCode = 503;
+    res.setHeader('content-type', 'application/json');
+    res.setHeader('retry-after', '10');
+    res.end(JSON.stringify({ error: 'service_unavailable', message: 'The database is unavailable. Please try again shortly.' }));
+    return;
+  }
   app.server.emit('request', req, res);
 }
